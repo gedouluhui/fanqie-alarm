@@ -356,6 +356,24 @@ test("automatic backups retain only the newest seven", async () => {
   db.close();
 });
 
+test("deleted sessions remain discoverable for recovery", async () => {
+  const db = await openTestDB();
+  await db.commit(() => {}, { session: focusDone("deleted", 25) });
+  await db.commit(() => {}, { removeSessionId: "deleted" });
+  const deleted = await db.listDeletedSessions();
+  assert.equal(deleted.length, 1);
+  assert.equal(deleted[0].id, "deleted");
+});
+
+test("a named backup can be read for restore", async () => {
+  const db = await openTestDB();
+  await db.commit(draft => { draft.settings.goal = 180; });
+  const created = await db.createBackup("manual");
+  const backup = await db.getBackup(created.key);
+  assert.equal(backup.archive.settings.goal, 180);
+  assert.equal(backup.reason, "manual");
+});
+
 test("only one window can hold the active timer lock", async () => {
   const locks = createLockManager();
   const a = await openTestDB("fanqie-lock-a", { locks });

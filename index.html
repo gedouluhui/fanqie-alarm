@@ -1510,6 +1510,16 @@ input[type=range]{height:20px}
         <div class="row"><div><div class="lbl">清空全部数据</div><div class="hint">任务、统计、设置一起恢复初始</div></div><div class="ctl"><button type="button" class="btn danger" id="btnWipe">清空</button></div></div>
       </div>
 
+      <div class="card" id="recoveryCard">
+        <h3>数据与恢复</h3>
+        <div id="recoveryStatus" class="note" aria-live="polite">正在读取本机数据状态…</div>
+        <div id="recoveryList"></div>
+        <div class="flexrow" style="margin-top:10px">
+          <button type="button" class="btn" id="recoveryBackup">立即备份</button>
+          <button type="button" class="btn" id="recoveryRefresh">刷新状态</button>
+        </div>
+      </div>
+
       <div class="card"><h3>快捷键</h3>
         <div class="note"><span class="kseg"><span class="kbd">空格</span> 开始 / 暂停</span>　<span class="kseg"><span class="kbd">E</span> 结束</span>　<span class="kseg"><span class="kbd">S</span> 跳过</span>　<span class="kseg"><span class="kbd">Z</span> 沉浸</span>　<span class="kseg"><span class="kbd">Ctrl K</span> 命令面板</span></div>
         <button type="button" class="btn" id="btnKeys" style="margin-top:10px">查看全部快捷键</button>
@@ -2184,6 +2194,16 @@ class FanqieDB {
     const records=await this.request(tx.objectStore("records"),"getAll");
     return records.filter(record=>record.key.startsWith("backup:")).sort((a,b)=>a.key.localeCompare(b.key));
   }
+  async getBackup(key){
+    if(typeof key!=="string"||!key.startsWith("backup:")) return null;
+    const tx=this.db.transaction("records","readonly");
+    return this.request(tx.objectStore("records"),"get",key);
+  }
+  async listDeletedSessions(){
+    const tx=this.db.transaction("records","readonly");
+    const records=await this.request(tx.objectStore("records"),"getAll");
+    return records.filter(record=>record.key.startsWith("deleted-session:")).map(({key,...record})=>record);
+  }
   async exportAll(){
     const tx=this.db.transaction("records","readonly");
     const store=tx.objectStore("records");
@@ -2398,6 +2418,7 @@ async function initData(){
     applyZoom();
     renderAll();
     renderStorageStatus();
+    renderRecoveryCenter();
     if(loadWriteProtected) toast("旧数据已保护，请到“我的 → 数据与恢复”导出原文",6000);
     else if(restored) toast("已恢复上次计时（暂停中）");
     else if(migration.migrated) toast("旧数据已安全迁移到本机数据库");
@@ -4590,6 +4611,7 @@ function go(p){
   /* 数字没变就复用上一次建的 DOM（别每进一次统计页重排几十个节点）；
      但换天了必须重建，休眠过零点回来也不会显示昨天的数。 */
   if(p==="stat" && (_stDomDirty || _stDay!==dayKey(new Date()))) renderStats();
+  if(p==="me") renderRecoveryCenter();
 }
 $("tabbar").querySelectorAll("button").forEach(b=>b.onclick=()=>go(b.dataset.p));
 
@@ -4850,6 +4872,92 @@ $("btnWipe").onclick=async ()=>{
     applySettingsToUI(); applyTheme(); applyZoom(); renderAll(); toast("已恢复初始状态；回滚备份已保留"); return;
   }
   S=clone(DEF); T.kind="focus"; statsDirty(); stopAll(); save(); applySettingsToUI(); applyTheme(); applyZoom(); renderAll(); toast("已恢复初始状态"); };
+
+async function renderRecoveryCenter(){
+  const status=$("recoveryStatus"), list=$("recoveryList");
+  if(!status||!list) return;
+  if(!useIndexedDB||!dataReady){
+    status.textContent=dataInitError?"数据存储初始化失败，旧数据仍保留。":"正在初始化本机数据库…";
+    list.innerHTML=""; return;
+  }
+  try{
+    const [state,runtime,migration,corrupt,runtimeCorrupt,backups,deleted]=await Promise.all([
+      dataDB.getState(),dataDB.getRuntime(),dataDB.getMeta("migration"),dataDB.getMeta("corrupt"),
+      dataDB.getMeta("runtime-corrupt"),dataDB.listBackups(),dataDB.listDeletedSessions()
+    ]);
+    const legacy=localStorage.getItem(STORE_KEY);
+    status.textContent=(storageOK?"存储正常":"存储异常")+" · revision "+state.revision
+      +" · "+(runtime?"有运行快照":"无运行快照")
+      +" · "+(legacy?"旧数据回滚副本保留":"无旧数据副本")
+      +(loadWriteProtected?" · 原档受保护":"");
+    const rows=[];
+    if(corrupt&&corrupt.raw) rows.push(`<div class="note">发现坏档原文，当前禁止覆盖。<button type="button" class="btn" data-recovery="export-corrupt">导出坏档原文</button></div>`);
+    if(runtimeCorrupt&&runtimeCorrupt.raw) rows.push(`<div class="note">发现损坏的运行快照。<button type="button" class="btn" data-recovery="export-runtime-corrupt">导出快照原文</button></div>`);
+    if(backups.length){
+      rows.push(`<div class="note">最近 ${backups.length} 份回滚备份</div>`);
+      for(const backup of backups.slice().reverse()){
+        const when=new Date(Number(backup.createdAt)||0).toLocaleString();
+        rows.push(`<div class="note">${esc(when)} · ${esc(backup.reason||"备份")} · ${backup.sessions.length} 条记录`
+          +` <button type="button" class="btn" data-recovery="restore-backup" data-key="${esc(backup.key)}">恢复</button></div>`);
+      }
+    }
+    if(deleted.length){
+      rows.push(`<div class="note">已删除但仍可恢复的记录：${deleted.length} 条</div>`);
+      for(const rec of deleted.slice(-8).reverse()){
+        rows.push(`<div class="note">${esc(rec.day||"未知日期")} · ${esc(labelOf(rec.type))} · ${Math.round((Number(rec.minutes)||0)*10)/10}′`
+          +` <button type="button" class="btn" data-recovery="restore-session" data-id="${esc(rec.id)}">恢复</button></div>`);
+      }
+    }
+    if(!rows.length) rows.push(`<div class="note">暂无坏档或回滚备份。完成一次修改后会自动保留恢复能力。</div>`);
+    list.innerHTML=rows.join("");
+  }catch(error){
+    status.textContent="无法读取恢复信息："+(error&&error.message?error.message:String(error));
+    list.innerHTML="";
+  }
+}
+async function restoreBackupRecord(key){
+  const backup=await dataDB.getBackup(key);
+  if(!backup) return toast("备份不存在或已被清理");
+  if(!await ask({title:"恢复回滚备份",text:"将用这份备份覆盖当前数据。操作前会再创建一份当前状态备份。",ok:"恢复",danger:true})) return;
+  const done=await withExclusiveTimerLock(async()=>{
+    const safety=await dataDB.createBackup("before-backup-restore");
+    if(!safety.ok){toast("恢复未执行：无法创建当前状态备份");return false;}
+    const archive={...backup.archive,sessions:backup.sessions,handoffReceipts:backup.receipts};
+    if(!await replaceAll(archive,{clearRuntime:true,preserveAllSessions:true})) return false;
+    T.kind="focus"; clearTimerMemory();
+    return true;
+  });
+  if(!done) return;
+  await dataDB.releaseTimerLock();
+  applySettingsToUI(); applyTheme(); applyZoom(); renderAll(); renderRecoveryCenter();
+  toast("已恢复备份");
+}
+$("recoveryBackup").onclick=async()=>{
+  if(!dataReady) return toast("数据存储尚未就绪，不能备份");
+  const result=await dataDB.createBackup("manual");
+  toast(result.ok?"已创建回滚备份":"备份失败："+(result.error&&result.error.message?result.error.message:"未知错误"));
+  renderRecoveryCenter();
+};
+$("recoveryRefresh").onclick=()=>renderRecoveryCenter();
+$("recoveryList").addEventListener("click",async e=>{
+  const button=e.target.closest("[data-recovery]"); if(!button) return;
+  const action=button.dataset.recovery;
+  if(action==="restore-backup") return restoreBackupRecord(button.dataset.key);
+  if(action==="restore-session"){
+    if(!await commitChange(()=>{},{restoreSessionId:button.dataset.id})) return;
+    renderAll(); renderRecoveryCenter(); toast("已恢复这条记录"); return;
+  }
+  if(action==="export-corrupt"){
+    const meta=await dataDB.getMeta("corrupt");
+    const raw=corruptRaw||(meta&&meta.raw);
+    if(raw) downloadText(raw,"番茄闹钟坏档原文-"+dayKey(new Date())+".json","application/json");
+    return;
+  }
+  if(action==="export-runtime-corrupt"){
+    const meta=await dataDB.getMeta("runtime-corrupt");
+    if(meta&&meta.raw) downloadText(meta.raw,"番茄闹钟运行快照原文-"+dayKey(new Date())+".json","application/json");
+  }
+});
 
 function applySettingsToUI(){
   ["sFocus","sShort","sLong","sEvery","sAway","sGoal"].forEach(id=>{
