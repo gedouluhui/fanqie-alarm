@@ -22,5 +22,6 @@ index.html.before-*.html
 
 # 排错产物
 *.log
+验收/*.status.txt
 __pycache__/
 *.pyc

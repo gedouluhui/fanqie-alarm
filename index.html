@@ -3082,7 +3082,7 @@ function restoreRT(input){
       && acc<=x.minutes*60+6)) return false;
     const tm = r && r.tm === "none" ? "none" : "count";
     const ageMin = (Date.now() - (Number(r.ts)||0))/60000;
-    if(!okKind || !Number.isFinite(acc) || acc < 1 || ageMin > 720){
+    if(!okKind || !Number.isFinite(acc) || acc < 0 || ageMin > 720){
       if(dataReady) dataDB.deleteRuntime(); else localStorage.removeItem(RT_KEY);
       return false;
     }

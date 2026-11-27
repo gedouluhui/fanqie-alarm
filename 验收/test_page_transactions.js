@@ -173,6 +173,34 @@ test("concurrent settlement of the same session commits once", async () => {
   assert.equal(results[0], results[1]);
 });
 
+test("restoreRT keeps a valid zero-second runtime snapshot", () => {
+  let deleted = 0;
+  const now = Date.now();
+  const context = vm.createContext({
+    T: { kind: "focus", total: 1500, acc: 0, status: "idle", task: null, sid: null, bk: [], posAt: 0, swAt: 0 },
+    S: { settings: { timing: "count" }, tasks: [], activeTaskId: null, handoffReceipts: [] },
+    loadWriteProtected: false,
+    rtNeedsReview: false,
+    dataReady: true,
+    dataDB: { deleteRuntime: async () => { deleted++; return { ok: true }; } },
+    localStorage: { removeItem() {} },
+    handoffSnapshot: () => ({ readable: true, records: [] }),
+    Date,
+    dayKey: () => "2026-11-27",
+    secsFor: () => 1500,
+    activeTask: () => null,
+    dlCleanBK: () => [],
+    dlBook() {},
+    toast() {}
+  });
+  vm.runInContext(cut("function restoreRT(input)", "function start(kind)"), context);
+  const restored = vm.runInContext(`restoreRT({sid:'s1',kind:'focus',total:14700,acc:0,tm:'count',status:'run',ts:${now},sw:${now},bk:[],pos:${now},task:null})`, context);
+  assert.equal(restored, true);
+  assert.equal(context.T.total, 14700);
+  assert.equal(context.T.status, "pause");
+  assert.equal(deleted, 0);
+});
+
 test("runtime snapshot keeps an extended focus total", () => {
   const context = vm.createContext({
     T: { status: "run", sid: "s1", task: null, kind: "focus", total: 14700, tm: "count", swAt: 1000, bk: [], posAt: 1000 },

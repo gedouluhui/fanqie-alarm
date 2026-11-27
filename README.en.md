@@ -10,7 +10,7 @@
 
 A Pomodoro timer for Windows that is **one HTML file inside a thin WebView2 host**.
 All UI and logic live in `index.html`; the C# shell only opens a window and points it at the file.
-No framework, no build step, no network: data stays in `localStorage` on your machine.
+No framework, no build step, no network: authoritative data lives in IndexedDB on your machine.
 
 ![Main window](docs/images/home.webp)
 
@@ -26,7 +26,7 @@ No framework, no build step, no network: data stays in `localStorage` on your ma
 - Away detection: switching windows, minimising or suspending the machine pauses the clock; coming back decides whether to credit the gap
 - Midnight split: a 22:00 → 01:00 session is booked per day, not by its end timestamp
 - In-flight snapshot: closing or crashing restores the session as paused, never credits offline time
-- Single-writer: only one window may write the save file; others go read-only and can take over
+- Safe multi-window edits: tasks and settings merge through IndexedDB transactions; only one window can hold the active timer lock
 - Tasks, task collections, give-up reasons, heatmap, focus-hours stats, white noise, desktop notifications
 - CSV / JSON export (CSV escapes `= + - @` prefixes to stop formula injection)
 
@@ -45,7 +45,9 @@ bash native/build_ship.sh                 # release exe with icon -> native/dist
 ## Verification
 
 ```bash
-python 验收/page_regress.py                    # page-level checks over CDP; opens a real window
+npm ci                                       # test-only fake-indexeddb dependency
+npm run test:all                             # IndexedDB, page transactions, storage, security, audio, timing, mutation gates
+PYTHONIOENCODING=utf-8 python 验收/page_storage_e2e.py  # two WebView2 targets, isolated profile
 node 验收/timing_harness.js index.html after   # 42-row timing truth table, cut from the live file
 node 验收/falsify_timing.js                    # 62 in-memory mutations, each must be named on failure
 node 验收/test_hardening.js && node 验收/test_hardening.js --selftest    # 26 checks + 8 mutations
@@ -57,7 +59,9 @@ so it never plays a sound. Each suite prints its own PASS/FAIL and known-answer 
 
 ## Where data lives
 
-`%LOCALAPPDATA%\FanqieAlarm\webview2` — never inside the program folder. Keys are prefixed `fanqie-alarm.*`.
+`%LOCALAPPDATA%\FanqieAlarm\webview2` stores the authoritative `fanqie-alarm` IndexedDB database. Legacy `localStorage` is imported once and retained only as a rollback copy. Use JSON export to move data between machines.
+
+The “Data & recovery” card shows revision, runtime snapshots, corrupt raw data, deleted records, and the seven latest rollback backups. Import, wipe, and backup restore create a safety backup and commit under the timer lock.
 
 ## Known limits
 
