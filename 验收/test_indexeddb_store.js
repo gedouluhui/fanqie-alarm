@@ -18,7 +18,7 @@ function loadFanqieDB() {
   return context.FanqieDB;
 }
 
-async function openTestDB(name = "fanqie-test-" + Math.random().toString(36).slice(2)) {
+async function openTestDB(name = "fanqie-test-" + Math.random().toString(36).slice(2), overrides = {}) {
   const FanqieDB = loadFanqieDB();
   const db = new FanqieDB({
     dbName: name,
@@ -35,7 +35,8 @@ async function openTestDB(name = "fanqie-test-" + Math.random().toString(36).sli
       sessions: [],
       handoffReceipts: [],
       cycle: 0
-    })
+    }),
+    ...overrides
   });
   await db.open();
   return db;
@@ -214,5 +215,75 @@ test("conflicting reuse of a session id aborts the transaction", async () => {
   const result = await db.commit(() => {}, { session: conflict });
   assert.equal(result.ok, false);
   assert.deepEqual(await db.getState(), before);
+  db.close();
+});
+
+test("valid legacy archive migrates once with its sessions", async () => {
+  const db = await openTestDB();
+  const archive = baseArchive();
+  archive.sessions.push(focusDone("legacy", 25));
+  const mainRaw = JSON.stringify(archive);
+  assert.equal((await db.migrateLegacy({ mainRaw, runtimeRaw: null })).migrated, true);
+  assert.equal((await db.migrateLegacy({ mainRaw, runtimeRaw: null })).migrated, false);
+  assert.deepEqual((await db.exportAll()).sessions.map(session => session.id), ["legacy"]);
+  db.close();
+});
+
+test("missing legacy archive initializes a default state", async () => {
+  const db = await openTestDB();
+  const result = await db.migrateLegacy({ mainRaw: null, runtimeRaw: null });
+  assert.equal(result.ok, true);
+  assert.equal((await db.getState()).revision, 1);
+  assert.deepEqual((await db.getState()).archive.tasks, []);
+  db.close();
+});
+
+test("corrupt legacy bytes are preserved and do not create an empty state", async () => {
+  const db = await openTestDB();
+  const raw = '{"ver":2,"tasks":[';
+  const result = await db.migrateLegacy({ mainRaw: raw, runtimeRaw: null, corruptRaw: raw });
+  assert.equal(result.ok, true);
+  assert.equal(result.protectedRaw, raw);
+  assert.equal((await db.getState()).revision, 0);
+  const corrupt = await db.getMeta("corrupt");
+  assert.equal(corrupt.raw, raw);
+  db.close();
+});
+
+test("future archive version is protected instead of normalized silently", async () => {
+  const db = await openTestDB(undefined, {
+    normalize: draft => {
+      if (Number(draft.ver) > 2) throw new Error("future version");
+      return draft;
+    }
+  });
+  const raw = JSON.stringify({ ver: 3, tasks: [] });
+  const result = await db.migrateLegacy({ mainRaw: raw, runtimeRaw: null });
+  assert.equal(result.protectedRaw, raw);
+  assert.equal((await db.getState()).revision, 0);
+  db.close();
+});
+
+test("runtime snapshot preserves extended focus duration", async () => {
+  const db = await openTestDB();
+  const snapshot = { sid: "s1", kind: "focus", total: 14700, acc: 100, status: "pause", tm: "count" };
+  assert.equal((await db.putRuntime(snapshot)).ok, true);
+  assert.equal((await db.getRuntime()).total, 14700);
+  assert.equal((await db.deleteRuntime()).ok, true);
+  assert.equal(await db.getRuntime(), null);
+  db.close();
+});
+
+test("automatic backups retain only the newest seven", async () => {
+  const db = await openTestDB();
+  for (let i = 0; i < 8; i++) {
+    await db.commit(draft => { draft.settings.goal = 120 + i; });
+    assert.equal((await db.createBackup("daily")).ok, true);
+    await new Promise(resolve => setTimeout(resolve, 2));
+  }
+  const backups = await db.listBackups();
+  assert.equal(backups.length, 7);
+  assert.equal(backups[0].archive.settings.goal, 121);
+  assert.equal(backups.at(-1).archive.settings.goal, 127);
   db.close();
 });

@@ -2046,6 +2046,87 @@ class FanqieDB {
     }
     if(changed) await this.recomputeArchive(store,archive,affected);
   }
+  async getMeta(key){
+    const tx=this.db.transaction("records","readonly");
+    return this.request(tx.objectStore("records"),"get","meta:"+key);
+  }
+  async migrateLegacy({mainRaw=null,runtimeRaw=null,corruptRaw=null}={}){
+    try{
+      return await this.writeTransaction(async tx=>{
+        const store=tx.objectStore("records");
+        const priorMigration=await this.request(store,"get","meta:migration");
+        if(priorMigration) return {ok:true,migrated:false,status:priorMigration.status};
+        let archive=null;
+        let protectedRaw=corruptRaw;
+        if(!protectedRaw){
+          if(mainRaw===null) archive=this.defaultArchive();
+          else try{ archive=this.normalize(JSON.parse(mainRaw)); }
+          catch(_){ protectedRaw=mainRaw; }
+        }
+        if(protectedRaw){
+          store.put({key:"meta:corrupt",raw:protectedRaw,savedAt:Date.now()});
+          store.put({key:"meta:migration",status:"protected",migratedAt:Date.now()});
+          return {ok:true,migrated:false,protectedRaw};
+        }
+        await this.clearRecordPrefixes(store,["session:","receipt:","deleted-session:"]);
+        for(const session of archive.sessions||[]) await this.writeSession(store,session);
+        for(const receipt of archive.handoffReceipts||[]){
+          if(!receipt||!receipt.id) continue;
+          store.put({key:"receipt:"+receipt.id,...receipt});
+        }
+        await this.recomputeArchive(store,archive,new Set((archive.tasks||[]).map(task=>task.id)));
+        store.put({key:"state",revision:1,archive,updatedAt:Date.now()});
+        if(runtimeRaw){
+          try{ store.put({key:"runtime",...JSON.parse(runtimeRaw)}); }
+          catch(_){ store.put({key:"meta:runtime-corrupt",raw:runtimeRaw,savedAt:Date.now()}); }
+        }
+        store.put({key:"meta:migration",status:"complete",migratedAt:Date.now(),source:"localStorage"});
+        return {ok:true,migrated:true,revision:1,archive};
+      });
+    }catch(error){return {ok:false,error};}
+  }
+  async getRuntime(){
+    const tx=this.db.transaction("records","readonly");
+    const record=await this.request(tx.objectStore("records"),"get","runtime");
+    if(!record) return null;
+    const {key,...snapshot}=record;
+    return snapshot;
+  }
+  async putRuntime(snapshot){
+    try{
+      return await this.writeTransaction(async tx=>{
+        tx.objectStore("records").put({key:"runtime",...structuredClone(snapshot)});
+        return {ok:true};
+      });
+    }catch(error){return {ok:false,error};}
+  }
+  async deleteRuntime(){
+    try{
+      return await this.writeTransaction(async tx=>{
+        tx.objectStore("records").delete("runtime");
+        return {ok:true};
+      });
+    }catch(error){return {ok:false,error};}
+  }
+  async createBackup(reason="manual"){
+    try{
+      const snapshot=await this.exportAll();
+      return await this.writeTransaction(async tx=>{
+        const store=tx.objectStore("records");
+        const key="backup:"+String(Date.now()).padStart(13,"0")+":"+Math.random().toString(36).slice(2,8);
+        store.put({key,createdAt:Date.now(),reason,...snapshot});
+        const records=await this.request(store,"getAll");
+        const backups=records.filter(record=>record.key.startsWith("backup:")).sort((a,b)=>a.key.localeCompare(b.key));
+        for(const old of backups.slice(0,Math.max(0,backups.length-7))) store.delete(old.key);
+        return {ok:true,key};
+      });
+    }catch(error){return {ok:false,error};}
+  }
+  async listBackups(){
+    const tx=this.db.transaction("records","readonly");
+    const records=await this.request(tx.objectStore("records"),"getAll");
+    return records.filter(record=>record.key.startsWith("backup:")).sort((a,b)=>a.key.localeCompare(b.key));
+  }
   async exportAll(){
     const tx=this.db.transaction("records","readonly");
     const store=tx.objectStore("records");
