@@ -3,8 +3,8 @@
   "version": "2.0.0-dev",
   "private": true,
   "scripts": {
-    "test": "node --test 验收/test_indexeddb_store.js",
-    "test:all": "node 验收/test_indexeddb_store.js && node 验收/test_storage_transactions.js && node 验收/test_hardening.js && node 验收/test_audio_guard.js && node 验收/timing_harness.js index.html after && node 验收/falsify_timing.js index.html"
+    "test": "node --test 验收/test_indexeddb_store.js 验收/test_page_transactions.js",
+    "test:all": "node --test 验收/test_indexeddb_store.js 验收/test_page_transactions.js && node 验收/test_storage_transactions.js && node 验收/test_hardening.js --selftest && node 验收/test_audio_guard.js --selftest && node 验收/timing_harness.js index.html after && node 验收/falsify_timing.js index.html"
   },
   "devDependencies": {
     "fake-indexeddb": "6.2.8"

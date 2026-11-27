@@ -64,7 +64,7 @@ function createLockManager() {
         }
       });
     },
-    query: async () => []
+    query: async () => [{ held: [...held].map(name => ({ name })), pending: [] }]
   };
 }
 
@@ -197,11 +197,33 @@ test("replaceArchive swaps the complete archive in one transaction", async () =>
   db.close();
 });
 
+test("replaceArchive can preserve more than the 4000 session display window", async () => {
+  const db = await openTestDB(undefined, {
+    normalize: (draft, options) => options?.preserveAllSessions ? draft : { ...draft, sessions: draft.sessions.slice(-4000) }
+  });
+  const archive = baseArchive();
+  archive.sessions = Array.from({ length: 4001 }, (_, i) => ({ ...focusDone("s" + i, 1), ts: i }));
+  const result = await db.replaceArchive(archive, { preserveAllSessions: true });
+  assert.equal(result.ok, true);
+  assert.equal((await db.exportAll()).sessions.length, 4001);
+  assert.equal((await db.getState()).archive.sessions.length, 4000);
+});
+
+test("replaceArchive can clear runtime in the same transaction", async () => {
+  const db = await openTestDB();
+  await db.putRuntime({ sid: "active", total: 1500, status: "run" });
+  const result = await db.replaceArchive(baseArchive(), { clearRuntime: true });
+  assert.equal(result.ok, true);
+  assert.equal(await db.getRuntime(), null);
+});
+
 test("session commits export the event and its receipt", async () => {
   const db = await openTestDB();
   const result = await db.commit(() => {}, { session: focusDone("f1", 25) });
   assert.equal(result.ok, true);
   const exported = await db.exportAll();
+  assert.equal((await db.getState()).archive.sessions.length, 1);
+  assert.equal((await db.getState()).archive.sessions[0].key, undefined);
   assert.deepEqual(exported.sessions.map(session => session.id), ["f1"]);
   assert.deepEqual(exported.receipts.map(receipt => receipt.id), ["f1"]);
   db.close();
@@ -345,6 +367,16 @@ test("only one window can hold the active timer lock", async () => {
   await a.releaseTimerLock();
   assert.equal((await b.acquireTimerLock("window-b")).ok, true);
   await b.releaseTimerLock();
+});
+
+test("another window can detect a busy active timer", async () => {
+  const locks = createLockManager();
+  const a = await openTestDB("fanqie-busy-a", { locks });
+  const b = await openTestDB("fanqie-busy-b", { locks });
+  await a.acquireTimerLock("window-a");
+  assert.equal(await b.timerLockBusy(), true);
+  await a.releaseTimerLock();
+  assert.equal(await b.timerLockBusy(), false);
 });
 
 test("lock request rejection returns a failure instead of hanging", { timeout: 1000 }, async () => {

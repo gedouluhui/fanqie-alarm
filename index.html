@@ -1849,7 +1849,7 @@ function applySessionRecords(archive, records){
   archive.handoffReceipts=Array.from(receipts.values());
   return added;
 }
-function mergeSave(d){
+function mergeSave(d,options={}){
   const m = clone(DEF);
   if(!d || typeof d!=="object") return m;
   if(Number(d.ver)>DEF.ver) throw new Error("存档版本高于当前程序");
@@ -1862,7 +1862,7 @@ function mergeSave(d){
     .filter(x=>x && typeof x==="object" && (x.minutes!=null || x.day!=null)).map(cleanSession);
   m.handoffReceipts=d.handoffReceipts || [];
   seedReceipts(m,allSessions);                // 迁移/导入先记凭据，再截断显示窗口
-  m.sessions=capSessions(allSessions);
+  m.sessions=options.preserveAllSessions?allSessions:capSessions(allSessions);
   m.activeTaskId= m.tasks.some(t=>t.id===d.activeTaskId) ? String(d.activeTaskId) : null;
   m.cycle       = Number.isInteger(d.cycle) ? Math.min(m.settings.every, Math.max(0,d.cycle)) : 0;
   m.lastGoalDay = (typeof d.lastGoalDay==="string" && dayReal(d.lastGoalDay)) ? d.lastGoalDay : "";
@@ -1972,6 +1972,14 @@ class FanqieDB {
     this._timerLockHeld=false;
   }
   async timerLockHeld(){ return this._timerLockHeld; }
+  async timerLockBusy(){
+    if(this._timerLockHeld) return false;
+    if(!this.locks||!this.locks.query) return false;
+    try{
+      const states=await this.locks.query();
+      return states.some(state=>(state.held||[]).concat(state.pending||[]).some(lock=>lock.name==="fanqie-alarm-active-timer"));
+    }catch(_){ return false; }
+  }
   request(store,method,...args){
     return new Promise((resolve,reject)=>{
       const req=store[method](...args);
@@ -2032,7 +2040,8 @@ class FanqieDB {
     return value;
   }
   async recomputeArchive(store,archive,affectedTasks){
-    const sessions=await this.request(store.index("sessions-by-start"),"getAll");
+    const sessionRecords=await this.request(store.index("sessions-by-start"),"getAll");
+    const sessions=sessionRecords.filter(record=>record.key.startsWith("session:")).map(({key,...record})=>record);
     for(const taskId of affectedTasks){
       const task=archive.tasks.find(t=>t.id===taskId);
       if(!task) continue;
@@ -2207,12 +2216,11 @@ class FanqieDB {
     }catch(error){return {ok:false,error};}
   }
   async replaceArchive(archive,options={}){
-    void options;
     try{
       return await this.writeTransaction(async tx=>{
         const store=tx.objectStore("records");
         const prior=await this.request(store,"get","state");
-        const normalized=this.normalize(structuredClone(archive));
+        const normalized=this.normalize(structuredClone(archive),{preserveAllSessions:!!options.preserveAllSessions});
         await this.clearRecordPrefixes(store,["session:","receipt:","deleted-session:"]);
         for(const session of normalized.sessions||[]) await this.writeSession(store,session);
         for(const receipt of normalized.handoffReceipts||[]){
@@ -2220,6 +2228,7 @@ class FanqieDB {
           store.put({key:"receipt:"+receipt.id,...receipt});
         }
         await this.recomputeArchive(store,normalized,new Set((normalized.tasks||[]).map(task=>task.id)));
+        if(options.clearRuntime) store.delete("runtime");
         const revision=(prior?prior.revision:0)+1;
         store.put({key:"state",revision,archive:normalized,updatedAt:Date.now()});
         return {ok:true,revision,archive:normalized};
@@ -2262,6 +2271,145 @@ let loadCorrupt = false;
 let loadWriteProtected = false;             // 原档未读到或坏档未保全：独立于临时存储错误，禁止后续覆盖
 let corruptRaw = null;
 let S = load();
+const useIndexedDB=typeof indexedDB!=="undefined";
+const dataDB=new FanqieDB({normalize:(draft,options)=>mergeSave(draft,options),defaultArchive:()=>clone(DEF)});
+let dataReady=false;
+let dataInitError=null;
+let dataRevision=0;
+async function commitChange(recipe,options){
+  if(!dataReady||loadWriteProtected){
+    toast(loadWriteProtected?"原档受保护，修复前不能写入":"数据存储尚未就绪，请稍后重试");
+    return false;
+  }
+  try{
+    const result=await dataDB.commit(recipe,options);
+    if(!result.ok) throw result.error||new Error("事务提交失败");
+    storageOK=true;
+    dataRevision=result.revision;
+    S=result.archive;
+    statsDirty();
+    renderStorageStatus();
+    return true;
+  }catch(error){
+    storageOK=false;
+    toast("保存失败："+(error&&error.message?error.message:String(error))+"；当前数据未改变");
+    renderStorageStatus();
+    return false;
+  }
+}
+async function replaceAll(archive,options){
+  if(!dataReady||loadWriteProtected){
+    toast(loadWriteProtected?"原档受保护，不能覆盖":"数据存储尚未就绪，请稍后重试");
+    return false;
+  }
+  try{
+    const result=await dataDB.replaceArchive(archive,options);
+    if(!result.ok) throw result.error||new Error("事务替换失败");
+    storageOK=true;
+    dataRevision=result.revision;
+    S=result.archive;
+    statsDirty();
+    renderStorageStatus();
+    return true;
+  }catch(error){
+    storageOK=false;
+    toast("保存失败："+(error&&error.message?error.message:String(error))+"；当前数据未改变");
+    renderStorageStatus();
+    return false;
+  }
+}
+async function saveRuntimeSnapshot(){ return saveRT(); }
+async function mutateArchive(recipe){
+  if(useIndexedDB) return commitChange(recipe);
+  recipe(S); save();
+  return true;
+}
+let commitTimer=null;
+let pendingCommit=null;
+function commitSoon(recipe){
+  clearTimeout(commitTimer);
+  pendingCommit=recipe;
+  commitTimer=setTimeout(async()=>{
+    const current=pendingCommit; pendingCommit=null; commitTimer=null;
+    if(current) await commitChange(current);
+  },350);
+}
+async function flushPendingCommit(){
+  clearTimeout(commitTimer); commitTimer=null;
+  const current=pendingCommit; pendingCommit=null;
+  return current?commitChange(current):true;
+}
+async function withExclusiveTimerLock(work){
+  if(await dataDB.timerLockHeld()) return work();
+  const lock=await dataDB.acquireTimerLock(WIN_ID);
+  if(!lock.ok){toast("另一个窗口正在计时，本次操作未执行");return false;}
+  try{return await work();}finally{await dataDB.releaseTimerLock();}
+}
+function renderStorageStatus(){
+  document.body.dataset.storage=storageOK&&dataReady?"ready":"error";
+}
+async function applyExternalState(revision){
+  if(!dataReady||revision<=dataRevision) return;
+  try{
+    const state=await dataDB.getState();
+    if(state.revision<revision) return;
+    dataRevision=state.revision;
+    S=state.archive;
+    statsDirty();
+    renderAll();
+  }catch(error){
+    storageOK=false;
+    renderStorageStatus();
+  }
+}
+async function initData(){
+  try{
+    await dataDB.open();
+    const mainRaw=localStorage.getItem(STORE_KEY);
+    const runtimeRaw=localStorage.getItem(RT_KEY);
+    const migration=await dataDB.migrateLegacy({mainRaw,runtimeRaw,corruptRaw:loadCorrupt?corruptRaw:null});
+    if(!migration.ok) throw migration.error||new Error("数据迁移失败");
+    if(migration.protectedRaw||migration.status==="protected"){
+      const corrupt=await dataDB.getMeta("corrupt");
+      loadCorrupt=true;
+      loadWriteProtected=true;
+      corruptRaw=migration.protectedRaw||(corrupt&&corrupt.raw)||"";
+    }
+    const state=await dataDB.getState();
+    dataRevision=state.revision;
+    S=state.archive;
+    dataReady=true;
+    const runtime=await dataDB.getRuntime();
+    const restored=!loadWriteProtected&&restoreRT(runtime);
+    if(restored){
+      const lock=await dataDB.acquireTimerLock(WIN_ID);
+      if(!lock.ok){
+        dualReadOnly=true;
+        const warning=document.getElementById("dualWarn");
+        if(warning) warning.classList.add("on");
+        toast("另一个窗口正在计时，本窗口只显示快照",6000);
+      }
+    }
+    dataDB.subscribe(message=>{
+      if(message&&message.type==="state-committed") applyExternalState(message.revision);
+    });
+    applySettingsToUI();
+    applyTheme();
+    applyZoom();
+    renderAll();
+    renderStorageStatus();
+    if(loadWriteProtected) toast("旧数据已保护，请到“我的 → 数据与恢复”导出原文",6000);
+    else if(restored) toast("已恢复上次计时（暂停中）");
+    else if(migration.migrated) toast("旧数据已安全迁移到本机数据库");
+  }catch(error){
+    dataInitError=error;
+    dataReady=false;
+    storageOK=false;
+    toast("数据存储初始化失败："+(error&&error.message?error.message:String(error))+"；已保留旧数据",8000);
+    renderStorageStatus();
+  }
+}
+/*__END_INIT_DATA__*/
 function dayKey(d){ return d.getFullYear()+"-"+String(d.getMonth()+1).padStart(2,"0")+"-"+String(d.getDate()).padStart(2,"0"); }
 function esc(t){ return String(t).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c])); }
 
@@ -2359,7 +2507,28 @@ function holdUncommitted(){
   T.acc=usedSec(); dlBook(); T.status="pause"; T.hold=false; T.awayAt=0;
   setNoise(); playBlocked(false); exitFs(); render();
 }
+const settlementFlights=new Map();
+async function settleSessionDB(rec){
+  const existing=settlementFlights.get(rec.id);
+  if(existing) return existing;
+  const flight=(async()=>{
+    if(await commitChange(()=>{},{session:rec})){
+      uncommittedSessions.delete(rec.id);
+      return "committed";
+    }
+    if(preserveSession(rec)){
+      toast("本段已暂存待恢复；点“导出”可取回，尚未写入统计");
+      return "preserved";
+    }
+    holdUncommitted();
+    toast("本段保存及暂存失败，计时已保留并暂停；请勿关闭，立即点“导出”保存恢复副本");
+    return false;
+  })();
+  settlementFlights.set(rec.id,flight);
+  try{return await flight;}finally{if(settlementFlights.get(rec.id)===flight)settlementFlights.delete(rec.id);}
+}
 function settleSession(rec){
+  if(useIndexedDB) return dataReady?settleSessionDB(rec):false;
   try{
     const candidate=clone(S);
     const prior=candidate.handoffReceipts.find(x=>x.id===rec.id);
@@ -2391,6 +2560,7 @@ function claimOwner(){ try{ localStorage.setItem(OWNER_KEY, WIN_ID + ":" + Date.
 function releaseOwner(){ const o = ownerSlot();      // 只让出自己的键，不许替别人注销
   if(o.id === WIN_ID){ try{ localStorage.removeItem(OWNER_KEY); }catch(_){} } }
 function beat(){
+  if(useIndexedDB) return;
   if(!dualReadOnly){
     if(ownerHeldByOther()) return dualYield();       // 有人接管了：把这段记完再退
     return claimOwner();                             // 键上是我＝续期；空/过期＝接手
@@ -2426,6 +2596,7 @@ function dualYield(){
 function dualPromote(why){ dualSetReadOnly(false); if(why) toast(why); }
 /* 初始化要等整段脚本跑完：这里要用到 T / S / stopAll / abort 的绑定，同步调用会踩到 TDZ。 */
 setTimeout(() => {
+  if(useIndexedDB) return;
   try{ for(let i = localStorage.length - 1; i >= 0; i--){ const k = localStorage.key(i);
     if(k && k.indexOf(LEGACY_KEYS) === 0) localStorage.removeItem(k); } }catch(_){}  // 倒着删，删键不跳位
   if(ownerHeldByOther()) dualSetReadOnly(true);
@@ -2434,7 +2605,10 @@ setTimeout(() => {
 setInterval(beat, 2000);
 // pagehide 在最终刷盘之后才释放所有权（见开机段的持久化监听器）。
 const takeBtn = document.getElementById("dualTake");
-if(takeBtn) takeBtn.addEventListener("click", () => dualPromote("现在由这个窗口记录"));
+if(takeBtn) takeBtn.addEventListener("click", () => {
+  if(useIndexedDB) return toast("另一个窗口正在计时；请在那里结束计时后再开始");
+  dualPromote("现在由这个窗口记录");
+});
 
 /* ---------------- 音频 ---------------- */
 const A = {ctx:null, master:null, alarmGain:null, noise:{src:null,gain:null,lfo:null}, noiseKey:null};
@@ -2818,7 +2992,39 @@ function progress(){ return Math.min(1, usedSec()/(T.total||1)); }
 function checkDone(){ if(T.status==="run" && S.settings.timing!=="none" && usedSec()>=T.total) complete(); }
 /* 进行中的那一段单独落盘：桌面上的 App 随时可能被关掉，一段跑了 18 分钟的专注
    不该因为窗口没关好就凭空消失。恢复时按"已暂停"回来，不补计离线时间。 */
+let runtimeSaveErrorShown=false;
+function buildRuntimeSnapshot(){
+  if(T.status==="run") dlSync();
+  const tm=T.tm||S.settings.timing;
+  ensureTimerIdentity(); refreshUncommitted();
+  return {sid:T.sid,task:T.task,kind:T.kind,total:T.total,
+    acc:tm==="none"?Math.round(usedSec()):Math.min(usedSec(),T.total),
+    tm,status:T.status,ts:Date.now(),day:dayKey(new Date()),sw:T.swAt,bk:T.bk,pos:T.posAt};
+}
+async function saveRTDB(){
+  if(rtNeedsReview||loadWriteProtected||!dataReady) return false;
+  try{
+    const holdsLock=await dataDB.timerLockHeld();
+    if(T.status==="idle"&&!holdsLock) return true;
+    if(!holdsLock) return false;
+    const result=T.status==="idle"?await dataDB.deleteRuntime():await dataDB.putRuntime(buildRuntimeSnapshot());
+    if(!result.ok) throw result.error||new Error("运行快照保存失败");
+    storageOK=true;
+    runtimeSaveErrorShown=false;
+    renderStorageStatus();
+    return true;
+  }catch(error){
+    storageOK=false;
+    if(!runtimeSaveErrorShown){
+      toast("运行快照保存失败："+(error&&error.message?error.message:String(error))+"；请勿关闭窗口");
+      runtimeSaveErrorShown=true;
+    }
+    renderStorageStatus();
+    return false;
+  }
+}
 function saveRT(){
+  if(useIndexedDB) return dataReady?saveRTDB():false;
   if(rtNeedsReview || !storageOK || dualReadOnly || ownerSlot().id!==WIN_ID) return;
   try{
     if(T.status==="idle"){ localStorage.removeItem(RT_KEY); return; }
@@ -2836,13 +3042,15 @@ function saveRT(){
       tm: tm, status:T.status,ts:Date.now(),day:dayKey(new Date()),sw:T.swAt,bk:T.bk,pos:T.posAt}));
   }catch(e){}
 }
-function restoreRT(){
-  let r=null;
-  try{ r = localStorage.getItem(RT_KEY); }catch(e){ return false; }
+function restoreRT(input){
+  let r=input;
+  if(arguments.length===0){
+    try{ r = localStorage.getItem(RT_KEY); }catch(e){ return false; }
+  }
   if(!r) return false;
   if(loadWriteProtected){ rtNeedsReview=true; return false; } // 主档 receipt 未能核查，也不能再次结算
   try{
-    r = JSON.parse(r);
+    if(typeof r==="string") r = JSON.parse(r);
     const okKind = r && ["focus","short","long"].includes(r.kind);
     const acc = Number(r.acc);
     // 扫描不完整不等于无 journal：保留 RT 字节，阻止继续/结算，待可读取后重开核查。
@@ -2853,9 +3061,13 @@ function restoreRT(){
       && acc<=x.minutes*60+6)) return false;
     const tm = r && r.tm === "none" ? "none" : "count";
     const ageMin = (Date.now() - (Number(r.ts)||0))/60000;
-    if(!okKind || !Number.isFinite(acc) || acc < 1 || ageMin > 720){ localStorage.removeItem(RT_KEY); return false; }
+    if(!okKind || !Number.isFinite(acc) || acc < 1 || ageMin > 720){
+      if(dataReady) dataDB.deleteRuntime(); else localStorage.removeItem(RT_KEY);
+      return false;
+    }
     T.kind = r.kind;
-    T.total = Math.max(60, Math.min(240*60, Number(r.total)||secsFor(r.kind)));
+    const savedTotal=Number(r.total);
+    T.total = Number.isFinite(savedTotal)&&savedTotal>=60 ? savedTotal : secsFor(r.kind);
     T.tm = tm;
     /* 不计时模式不夹到 total：那个模式本来就没有"上限"，夹一刀就是丢时长。
        倒计时／正计时照旧封顶 —— 回来后先停在"该结束了"，由用户决定。 */
@@ -2876,9 +3088,61 @@ function restoreRT(){
     T.dAcc = T.bk.reduce((s,x)=>s+x[2], 0); T.dAway = 0;
     dlBook();                                    // 把落盘那一刻还没结算的零头在场秒补进桶里
     return true;
-  }catch(e){ try{ localStorage.removeItem(RT_KEY); }catch(_){} return false; }
+  }catch(e){
+    if(dataReady) dataDB.deleteRuntime(); else try{ localStorage.removeItem(RT_KEY); }catch(_){}
+    return false;
+  }
+}
+function clearTimerMemory(){
+  T.sid=null; T.task=null;
+  T.status="idle"; T.acc=0; T.awayAt=0; T.awayTotal=0; T.hold=false; T.swAt=0; T.total=secsFor(T.kind);
+  dlReset();
+  playBlocked(false); exitFs(); setNoise(); render();
+}
+async function stopAllDB(){
+  if(T.status==="idle") return true;
+  if(!await dataDB.timerLockHeld()){
+    toast("这个窗口没有计时锁，不能清除另一个窗口的运行快照");
+    return false;
+  }
+  refreshUncommitted();
+  const pending=uncommittedSessions.get(T.sid);
+  if(pending&&!preserveSession(pending)){
+    holdUncommitted(); toast("本段仍未保全，暂不能清除；请恢复存储或先导出"); return false;
+  }
+  const removed=await dataDB.deleteRuntime();
+  if(!removed.ok){
+    holdUncommitted(); toast("运行快照删除失败，计时已保留；请勿关闭窗口"); return false;
+  }
+  clearTimerMemory();
+  await dataDB.releaseTimerLock();
+  return true;
+}
+async function startDB(kind,totalSec){
+  if(!dataReady||loadWriteProtected){ toast("数据存储尚未就绪或原档受保护，不能开始计时"); return false; }
+  if(rtNeedsReview){ toast("上次计时待核查，请先到恢复中心处理"); return false; }
+  if(T.status!=="idle") return false;
+  const lock=await dataDB.acquireTimerLock(WIN_ID);
+  if(!lock.ok){ toast("另一个窗口正在计时；请先在那里结束或暂停"); return false; }
+  T.sid=newSessionId();
+  const task=activeTask(); T.task=task?{id:task.id,title:task.title}:null;
+  T.kind=kind||T.kind;
+  T.total=(typeof totalSec==="number"&&totalSec>0)?totalSec:secsFor(T.kind);
+  T.status="run"; T.startAt=mono(); T.acc=0; T.awayTotal=0; T.awayAt=0; T.hold=false;
+  T.tm=S.settings.timing;
+  beatOn(); T.swAt=Date.now(); dlReset();
+  playBlocked(false); setNoise();
+  if(!await saveRT()){
+    clearTimerMemory();
+    await dataDB.releaseTimerLock();
+    return false;
+  }
+  render();
+  if(startedAway()) awayStart();
+  return true;
 }
 function start(kind){
+  if(useIndexedDB) return dataReady?startDB(kind,arguments[1]):false;
   /* 可选的第二参数：临时时长（"再来 5 分钟"用）。签名保持 start(kind) 是为了不惊动验收里
      timing_harness 的切片锚点——那里按整串 `function start(kind){` 切代码。 */
   const totalSec = arguments[1];
@@ -2914,7 +3178,23 @@ function pause(freezeSec){
   setNoise();
   render(); saveRT();
 }
+async function resumeDB(){
+  if(T.status!=="pause") return false;
+  if(rtNeedsReview||!await dataDB.timerLockHeld()){
+    toast("这个窗口没有计时权或计时待核查，不能继续");
+    return false;
+  }
+  const pending=uncommittedSessions.get(T.sid);
+  if(pending) pending.status="abort";
+  T.startAt=mono(); beatOn(); T.status="run"; T.awayAt=0; T.hold=false;
+  dlBook();
+  const np=Date.now(); if(np>T.posAt) T.posAt=np;
+  setNoise(); render();
+  if(!await saveRT()){ pause(); return false; }
+  return true;
+}
 function resume(){
+  if(useIndexedDB) return dataReady?resumeDB():false;
   if(T.status!=="pause") return;
   if(rtNeedsReview || dualReadOnly || ownerSlot().id!==WIN_ID){ toast("这个窗口只读或计时待核查，不能继续；请先确认记录权"); return; }
   const pending=uncommittedSessions.get(T.sid);
@@ -2926,6 +3206,7 @@ function resume(){
   setNoise(); render(); saveRT();
 }
 function stopAll(){
+  if(useIndexedDB) return dataReady?stopAllDB():false;
   // 已尝试结算的草稿不能从另一条重置/切换入口绕过保全；普通未结算段的显式丢弃仍保留。
   refreshUncommitted();
   const pending=T.status!=="idle" && uncommittedSessions.get(T.sid);
@@ -2988,7 +3269,36 @@ function skipFocusRecord(){
   const sp = (dlClose(), dlSplit(m));
   return settleSession(recordSession("focus", m, "abort", "跳过", sp));
 }
+let completing=false;
+async function completeDB(){
+  if(completing||T.status==="idle"||rtNeedsReview) return false;
+  completing=true;
+  try{
+    const kind=T.kind;
+    const mins=recordSec()/60;
+    const awayMin=T.awayTotal/60000;
+    const recMin=Math.round((kind==="focus"?Math.max(0.2,mins):mins)*10)/10;
+    const sp=(dlClose(),dlSplit(recMin));
+    const result=await settleSessionDB(recordSession(kind,recMin,"done",null,sp));
+    if(!result) return false;
+    const next=nextKind(kind);
+    if(!await stopAllDB()) return false;
+    T.kind=next; T.total=secsFor(next);
+    T.awayTotal=awayMin*60000;
+    renderAll();
+    if(result!=="committed") return false;
+    playAlarm();
+    if(typeof notifyDone==="function") notifyDone(kind,recMin);
+    if(typeof maybeGoalHit==="function") await maybeGoalHit();
+    if(S.settings.autoNext){
+      const started=await startDB(next);
+      if(started) toast(kind==="focus"?"番茄完成，自动开始休息":"休息结束，自动开始专注");
+    }else showEnd(kind,mins,next,awayMin,dlText(sp));
+    return true;
+  }finally{ completing=false; }
+}
 function complete(){
+  if(useIndexedDB) return dataReady?completeDB():false;
   if(T.status==="idle" || rtNeedsReview) return;
   const kind = T.kind;
   const mins = recordSec()/60;
@@ -3013,7 +3323,24 @@ function nextKind(k){
   if(k!=="focus") return "focus";
   return (S.cycle||0) >= (S.settings.every||4) ? "long" : "short";
 }
+async function abortDB(reason,awayMs){
+  if(T.status==="idle"||rtNeedsReview) return false;
+  const mins=recordSec()/60;
+  const recMin=Math.round(Math.max(0,mins)*10)/10;
+  const sp=(dlClose(),dlSplit(recMin));
+  const result=await settleSessionDB(recordSession(T.kind,recMin,"abort",reason,sp));
+  if(!result) return false;
+  const spTxt=dlText(sp);
+  if(result==="committed") toast("已记录："+(reason||"结束")+" · "+(Math.round(mins)<1?"不足 1 分钟":Math.round(mins)+" 分钟")+
+    (awayMs>0?"（离开 "+Math.round(awayMs/60000)+" 分钟没计入）":"")+
+    (spTxt?"｜跨了零点，两天各记："+spTxt:""));
+  const next=nextKind(T.kind);
+  if(!await stopAllDB()) return false;
+  T.kind=next; T.total=secsFor(next); renderAll();
+  return true;
+}
 function abort(reason, awayMs){
+  if(useIndexedDB) return dataReady?abortDB(reason,awayMs):false;
   if(T.status==="idle" || rtNeedsReview) return;
   const mins = recordSec()/60;                 // 离开的那段在停表时就没计入，这里不需要再剥
   const recMin = Math.round(Math.max(0,mins)*10)/10;
@@ -3138,7 +3465,7 @@ function render(){
   // 主按钮/呼吸环走 --phase-* 三枚令牌：休息时它们一起转青绿，不再"环是绿的、按钮还是红的"
   const phase = T.kind==="focus" ? "focus" : "rest";
   if(document.body.dataset.phase!==phase) document.body.dataset.phase = phase;
-  const tk = activeTask();
+  const tk = T.status!=="idle" ? T.task : activeTask();
   const ctt = $("curTaskText");
   if(ctt){
     const label = tk ? tk.title : (T.kind==="focus" ? "选择任务" : "休息一下");
@@ -3200,17 +3527,20 @@ function renderPresets(){
   const box=$("presets"); const list=(S.settings.presets||"25,30,45").split(/[,,\s]+/).map(Number).filter(n=>n>=1&&n<=240);
   box.innerHTML = list.map(n=>`<button type="button" data-n="${n}" class="${S.settings.focus===n?"sel":""}" aria-pressed="${S.settings.focus===n}">${n}分</button>`).join("")
     + `<span class="custom"><span class="cl">自定义</span><input type="number" id="presetCustom" min="1" max="240" value="${S.settings.focus}" aria-label="自定义时长（分钟）"><button type="button" id="presetApply">设定</button></span>`;
-  box.querySelectorAll("button[data-n]").forEach(b=>b.onclick=()=>{
+  box.querySelectorAll("button[data-n]").forEach(b=>b.onclick=async()=>{
     if(T.status!=="idle") return toast("计时中不能改时长");
-    S.settings.focus=+b.dataset.n; $("sFocus").value=S.settings.focus;
-    T.total=T.kind==="focus"?S.settings.focus*60:T.total; if(T.kind!=="focus") T.total=secsFor(T.kind);
-    renderPresets(); render(); save();
+    const value=+b.dataset.n;
+    if(!await mutateArchive(draft=>{draft.settings.focus=value;})) return;
+    $("sFocus").value=value;
+    T.total=T.kind==="focus"?value*60:T.total; if(T.kind!=="focus") T.total=secsFor(T.kind);
+    renderPresets(); render();
   });
-  $("presetApply").onclick=()=>{
+  $("presetApply").onclick=async()=>{
     const v=+$("presetCustom").value; if(!v||v<1||v>240) return toast("请输入 1–240 分钟");
     if(T.status!=="idle") return toast("计时中不能改时长");
-    S.settings.focus=v; $("sFocus").value=v; if(T.kind==="focus") T.total=v*60;
-    renderPresets(); render(); save();
+    if(!await mutateArchive(draft=>{draft.settings.focus=v;})) return;
+    $("sFocus").value=v; if(T.kind==="focus") T.total=v*60;
+    renderPresets(); render();
   };
 }
 function syncSeg(){
@@ -3232,8 +3562,8 @@ function renderSegs(){
           if(T.status!=="idle" && !(await ask({title:"切换类型",
             text:"正在计时，切换到「"+labelOf(b.dataset.v)+"」？当前这一段不会记入统计。", ok:"切换"}))) return;
           if(T.sid!==sid) return toast("原计时段已变化，本次切换未生效");
-          if(!stopAll()) return;
-          T.kind=b.dataset.v; T.total=secsFor(T.kind); render(); save();
+          if(!await stopAll()) return;
+          T.kind=b.dataset.v; T.total=secsFor(T.kind); render();
         } else {
           /* 计时方式中途一改，正在跑的这段同样会被丢掉 —— 原来只有"类型"这条路会二次确认，
              切"正计时/不计时"是静默清零，同一件事两种待遇。现在两处都问。 */
@@ -3241,11 +3571,11 @@ function renderSegs(){
             text:"正在计时，改成「"+b.textContent.trim()+"」会结束当前这一段，且不记入统计。", ok:"切换"}))) return;
           if(key==="timing"){
             if(T.sid!==sid) return toast("原计时段已变化，本次切换未生效");
-            if(T.status!=="idle" && !stopAll()) return;
+            if(T.status!=="idle" && !await stopAll()) return;
           }
-          S.settings[key]=b.dataset.v;
+          if(!await mutateArchive(draft=>{draft.settings[key]=b.dataset.v;})) return;
           if(key==="mode" && b.dataset.v==="xueba" && T.status==="run") requestFs();
-          render(); save();
+          render();
         }
       };
     });
@@ -3342,52 +3672,68 @@ function renderTodo(){
   }
 }
 function taskRowOf(el){ const row = el && el.closest ? el.closest(".task") : null; return row ? S.tasks.find(t=>t.id===row.dataset.id) : null; }
-function pickTask(t){
-  if(!t) return;
-  if(S.activeTaskId===t.id){ S.activeTaskId=null; toast("已取消关联"); }
-  else { S.activeTaskId=t.id; toast("当前番茄钟："+t.title); }
-  save(); renderTodo(); render();
+async function pickTask(t){
+  if(!t) return false;
+  const active=S.activeTaskId===t.id?null:t.id;
+  if(!await mutateArchive(draft=>{draft.activeTaskId=active;})) return false;
+  toast(active?"当前番茄钟："+t.title:"已取消关联");
+  renderTodo(); render();
+  return true;
 }
 async function deleteTaskById(id){
-  const idx = S.tasks.findIndex(t=>t.id===id); if(idx<0) return;
+  const idx = S.tasks.findIndex(t=>t.id===id); if(idx<0) return false;
   const t = S.tasks[idx];
   const wasActive = S.activeTaskId===id;
-  S.tasks.splice(idx,1);
-  if(wasActive) S.activeTaskId=null;
-  save(); renderTodo(); renderColls(); render();
-  toast("已删除「"+t.title.slice(0,16)+"」", 6000, {label:"撤销", fn:()=>{
-    if(!S.tasks.some(x=>x.id===t.id)) S.tasks.splice(Math.min(idx, S.tasks.length), 0, t);
-    if(wasActive) S.activeTaskId=t.id;
-    save(); renderTodo(); renderColls(); render(); toast("已撤销删除");
+  if(!await mutateArchive(draft=>{
+    draft.tasks=draft.tasks.filter(x=>x.id!==id);
+    if(wasActive) draft.activeTaskId=null;
+  })) return false;
+  renderTodo(); renderColls(); render();
+  toast("已删除「"+t.title.slice(0,16)+"」", 6000, {label:"撤销", fn:async()=>{
+    if(!await mutateArchive(draft=>{
+      if(!draft.tasks.some(x=>x.id===t.id)) draft.tasks.splice(Math.min(idx,draft.tasks.length),0,t);
+      if(wasActive) draft.activeTaskId=t.id;
+    })) return;
+    renderTodo(); renderColls(); render(); toast("已撤销删除");
   }});
+  return true;
 }
 async function clearDoneTasks(){
   const removed = S.tasks.filter(t=>t.done);
-  if(!removed.length) return;
-  if(!(await ask({title:"清理已完成", danger:true, ok:"清理 "+removed.length+" 个", text:"从列表里移除 "+removed.length+" 个已完成任务；统计里的历史记录不受影响。"}))) return;
+  if(!removed.length) return false;
+  if(!(await ask({title:"清理已完成", danger:true, ok:"清理 "+removed.length+" 个", text:"从列表里移除 "+removed.length+" 个已完成任务；统计里的历史记录不受影响。"}))) return false;
   const prevActive = S.activeTaskId;
-  S.tasks = S.tasks.filter(t=>!t.done);
-  if(removed.some(t=>t.id===S.activeTaskId)) S.activeTaskId=null;
-  save(); renderTodo(); renderColls(); render();
-  toast("已清理 "+removed.length+" 个已完成任务", 6000, {label:"撤销", fn:()=>{
-    for(const t of removed.slice().reverse()) if(!S.tasks.some(x=>x.id===t.id)) S.tasks.push(t);
-    S.activeTaskId = prevActive;
-    save(); renderTodo(); renderColls(); render(); toast("已恢复");
+  if(!await mutateArchive(draft=>{
+    draft.tasks=draft.tasks.filter(t=>!t.done);
+    if(removed.some(t=>t.id===draft.activeTaskId)) draft.activeTaskId=null;
+  })) return false;
+  renderTodo(); renderColls(); render();
+  toast("已清理 "+removed.length+" 个已完成任务", 6000, {label:"撤销", fn:async()=>{
+    if(!await mutateArchive(draft=>{
+      for(const t of removed.slice().reverse()) if(!draft.tasks.some(x=>x.id===t.id)) draft.tasks.push(t);
+      draft.activeTaskId=prevActive;
+    })) return;
+    renderTodo(); renderColls(); render(); toast("已恢复");
   }});
+  return true;
 }
 async function renameTask(t){
-  if(!t) return;
+  if(!t) return false;
   const v = await ask({title:"重命名任务", input:t.title, ok:"保存"});
-  if(v){ t.title=v.slice(0,120); save(); renderTodo(); render(); }
+  if(!v) return false;
+  if(!await mutateArchive(draft=>{const task=draft.tasks.find(x=>x.id===t.id);if(task)task.title=v.slice(0,120);})) return false;
+  renderTodo(); render();
+  return true;
 }
 async function editEstimate(t){
-  if(!t) return;
+  if(!t) return false;
   const v = await ask({title:"预估番茄数", input:String(t.est||1), ok:"保存"});
-  if(v){
-    const n = parseInt(v,10);
-    if(!(n>=1 && n<=99)) return toast("请输入 1–99 之间的整数");
-    t.est=n; save(); renderTodo(); render();
-  }
+  if(!v) return false;
+  const n = parseInt(v,10);
+  if(!(n>=1 && n<=99)) return toast("请输入 1–99 之间的整数");
+  if(!await mutateArchive(draft=>{const task=draft.tasks.find(x=>x.id===t.id);if(task)task.est=n;})) return false;
+  renderTodo(); render();
+  return true;
 }
 function openTaskMenu(id){
   const t = S.tasks.find(x=>x.id===id); if(!t) return;
@@ -3419,10 +3765,14 @@ function openTaskMenu(id){
   $("taskMenuClose").onclick = close;
   $("taskMenuList").querySelectorAll("button[data-act]").forEach(b=>b.onclick=async ()=>{
     const act=b.dataset.act;
-    if(act==="pick"){ pickTask(t); close(); return; }
+    if(act==="pick"){ close(); return pickTask(t); }
     if(act==="rename"){ close(); return renameTask(t); }
     if(act==="est"){ close(); return editEstimate(t); }
-    if(act==="today"){ t.today=!t.today; save(); renderTodo(); close(); return; }
+    if(act==="today"){
+      const today=!t.today;
+      if(!await mutateArchive(draft=>{const task=draft.tasks.find(x=>x.id===t.id);if(task)task.today=today;})) return;
+      renderTodo(); close(); return;
+    }
     if(act==="del"){ close(); return deleteTaskById(t.id); }
     if(act==="move"){
       const items = S.collections.map(c=>`<button type="button" class="menu-row" data-cid="${esc(c.id)}">`
@@ -3431,8 +3781,10 @@ function openTaskMenu(id){
       $("taskMenuSub").textContent = "选择目标待办集";
       $("taskMenuList").innerHTML = items + '<div class="menu-sep"></div>' +
         `<button type="button" class="menu-row" data-act="back"><span class="mi">${ic.move}</span><span>返回</span></button>`;
-      $("taskMenuList").querySelectorAll("[data-cid]").forEach(x=>x.onclick=()=>{
-        t.cid=x.dataset.cid; save(); renderTodo(); close(); toast("已移到「"+((S.collections.find(c=>c.id===t.cid)||{}).name||"默认")+"」");
+      $("taskMenuList").querySelectorAll("[data-cid]").forEach(x=>x.onclick=async()=>{
+        const cid=x.dataset.cid;
+        if(!await mutateArchive(draft=>{const task=draft.tasks.find(item=>item.id===t.id);if(task)task.cid=cid;})) return;
+        renderTodo(); close(); toast("已移到「"+((S.collections.find(c=>c.id===cid)||{}).name||"默认")+"」");
       });
       $("taskMenuList").querySelector('[data-act="back"]').onclick=()=>openTaskMenu(t.id);
     }
@@ -3440,20 +3792,23 @@ function openTaskMenu(id){
   mask.classList.add("on");
 }
 /* 事件委托：3000 条任务也只有这一组监听器（旧实现每行挂 3 个闭包）。 */
-$("taskList").addEventListener("click", e=>{
+$("taskList").addEventListener("click", async e=>{
   const more = e.target.closest('[data-act="more"]');
   if(more){ todoShown += TODO_PAGE; renderTodo(); return; }
   const row = e.target.closest(".task"); if(!row) return;
   const t = taskRowOf(e.target); if(!t) return;
   if(e.target.closest(".chk")){
     e.stopPropagation();
-    t.done=!t.done;
-    if(t.done && S.activeTaskId===t.id){ S.activeTaskId=null; toast("任务已完成，已取消挂载"); }
-    save(); renderTodo(); renderColls(); render(); return;
+    const done=!t.done;
+    if(!await mutateArchive(draft=>{
+      const task=draft.tasks.find(x=>x.id===t.id); if(!task) return;
+      task.done=done;
+      if(done&&draft.activeTaskId===t.id){ draft.activeTaskId=null; toast("任务已完成，已取消挂载"); }
+    })) return;
+    renderTodo(); renderColls(); render(); return;
   }
   if(e.target.closest('.tm')){ e.stopPropagation(); openTaskMenu(t.id); return; }
-  if(e.target.closest('.t')){ pickTask(t); return; }
-  pickTask(t);
+  await pickTask(t);
 });
 $("taskList").addEventListener("dblclick", e=>{
   const tt = e.target.closest(".t"); if(!tt) return;
@@ -3465,15 +3820,17 @@ $("taskList").addEventListener("keydown", e=>{
   if(e.key==="Enter" || e.key===" "){ e.preventDefault(); pickTask(taskRowOf(row)); }
   else if(e.key==="Delete"){ e.preventDefault(); deleteTaskById(row.dataset.id); }
 });
-function addTask(){
+async function addTask(){
   const inp=$("newTask"); const v=inp.value.trim();
   if(!v) return toast("先写点内容");
-  const cid = (todoFilter!=="all"&&todoFilter!=="today"&&todoFilter!=="open") ? todoFilter : (S.collections[0]&&S.collections[0].id);
-  const t = {id:"t"+Date.now(), title:v, est:+$("newTaskEst").value||1, donePomo:0, focusMin:0, done:false, today:true, cid, createdAt:Date.now()};
-  S.tasks.push(t);
-  inp.value=""; save(); todoShown = Math.max(TODO_PAGE, todoShown); renderTodo(); renderColls();
-  if(todoQuery.trim() && !todoMatches(t, todoQuery.trim().toLowerCase())) toast("已添加；当前搜索条件下不显示");
+  const validFilter=S.collections.some(c=>c.id===todoFilter);
+  const cid=validFilter?todoFilter:(S.collections[0]&&S.collections[0].id);
+  const t={id:"t"+Date.now(),title:v,est:+$("newTaskEst").value||1,donePomo:0,focusMin:0,done:false,today:true,cid,createdAt:Date.now()};
+  if(!await mutateArchive(draft=>{draft.tasks.push(t);})) return false;
+  inp.value=""; todoShown=Math.max(TODO_PAGE,todoShown); renderTodo(); renderColls();
+  if(todoQuery.trim()&&!todoMatches(t,todoQuery.trim().toLowerCase())) toast("已添加；当前搜索条件下不显示");
   inp.focus();
+  return true;
 }
 $("btnTaskSearch").onclick=()=>{
   todoSearchOpen = !todoSearchOpen;
@@ -3499,20 +3856,28 @@ function renderColls(){
     const c=S.collections.find(x=>x.id===b.dataset.id);
     if(b.dataset.a==="rename"){
       const n=await ask({title:"重命名待办集", input:c.name, ok:"改名"});
-      if(n){ c.name=n.slice(0,20); save(); renderColls(); renderTodo(); }
+      if(!n) return;
+      if(!await mutateArchive(draft=>{const item=draft.collections.find(x=>x.id===c.id);if(item)item.name=n.slice(0,20);})) return;
+      renderColls(); renderTodo();
     }
     else {
       if(S.collections.length<=1) return toast("至少保留一个待办集");
       if(!(await ask({title:"删除待办集", text:"删除「"+c.name+"」？其中任务会移到第一个待办集。", ok:"删除", danger:true}))) return;
-      S.collections=S.collections.filter(x=>x.id!==c.id);
-      S.tasks.forEach(t=>{ if(t.cid===c.id) t.cid=S.collections[0].id; });
-      save(); renderColls(); renderTodo();
+      if(!await mutateArchive(draft=>{
+        draft.collections=draft.collections.filter(x=>x.id!==c.id);
+        draft.tasks.forEach(t=>{if(t.cid===c.id)t.cid=draft.collections[0].id;});
+      })) return;
+      if(todoFilter===c.id) todoFilter="all";
+      renderColls(); renderTodo();
     }
   });
 }
-function addColl(){
+async function addColl(){
   const v=$("newColl").value.trim(); if(!v) return toast("写个名字");
-  S.collections.push({id:"c"+Date.now(),name:v.slice(0,20)}); $("newColl").value=""; save(); renderColls(); renderTodo();
+  const coll={id:"c"+Date.now(),name:v.slice(0,20)};
+  if(!await mutateArchive(draft=>{draft.collections.push(coll);})) return false;
+  $("newColl").value=""; renderColls(); renderTodo();
+  return true;
 }
 
 /* ---------------- 统计 ----------------
@@ -3554,7 +3919,7 @@ function buildStats(){
       const c=(dayPomo.get(x.day)||0)+1; dayPomo.set(x.day,c);
       if(c>maxDay) maxDay=c;
       min+=m; pomos++;
-    } else if(x.status==="abort"){
+    } else if(x.type==="focus"&&x.status==="abort"){
       aborts++;
       if(x.reason) reason.set(x.reason,(reason.get(x.reason)||0)+1);
     }
@@ -3926,25 +4291,31 @@ function renderStats(){
   updateLiveHints();
   _stDomDirty = false;
 }
-function removeSessionRecord(id){
-  const idx = S.sessions.findIndex(x=>x.id===id);
-  if(idx<0) return;
-  const rec = S.sessions[idx];
-  const tk = rec.taskId ? S.tasks.find(t=>t.id===rec.taskId) : null;
-  const wasDone = rec.type==="focus" && rec.status==="done";
-  const oldFocus = tk ? (Number(tk.focusMin)||0) : 0;
-  const oldPomo = tk ? (Number(tk.donePomo)||0) : 0;
-  S.sessions.splice(idx,1);
-  if(tk){
-    tk.focusMin = Math.max(0, Math.round((oldFocus - (Number(rec.minutes)||0))*10)/10);
-    if(wasDone) tk.donePomo = Math.max(0, oldPomo-1);
+async function removeSessionRecord(id){
+  const idx=S.sessions.findIndex(x=>x.id===id);
+  if(idx<0) return false;
+  const rec=S.sessions[idx];
+  if(useIndexedDB){
+    if(!await commitChange(()=>{},{removeSessionId:id})) return false;
+  }else{
+    const tk=rec.taskId?S.tasks.find(t=>t.id===rec.taskId):null;
+    const wasDone=rec.type==="focus"&&rec.status==="done";
+    const oldFocus=tk?(Number(tk.focusMin)||0):0;
+    const oldPomo=tk?(Number(tk.donePomo)||0):0;
+    S.sessions.splice(idx,1);
+    if(tk){
+      tk.focusMin=Math.max(0,Math.round((oldFocus-(Number(rec.minutes)||0))*10)/10);
+      if(wasDone)tk.donePomo=Math.max(0,oldPomo-1);
+    }
+    statsDirty(); save();
   }
-  statsDirty(); save(); renderStats(); renderTodo(); refreshStats();
-  toast("已删除这条 "+(Math.round((rec.minutes||0)*10)/10)+"′ 记录", 6000, {label:"撤销", fn:()=>{
-    if(!S.sessions.some(x=>x.id===rec.id)) S.sessions.splice(Math.min(idx,S.sessions.length),0,rec);
-    if(tk){ tk.focusMin=oldFocus; tk.donePomo=oldPomo; }
-    statsDirty(); save(); renderStats(); renderTodo(); refreshStats(); toast("已撤销删除");
+  renderStats(); renderTodo(); refreshStats();
+  toast("已删除这条 "+(Math.round((rec.minutes||0)*10)/10)+"′ 记录",6000,{label:"撤销",fn:async()=>{
+    const restored=useIndexedDB?await commitChange(()=>{},{restoreSessionId:id}):(S.sessions.splice(Math.min(idx,S.sessions.length),0,rec),save());
+    if(!restored)return;
+    renderStats(); renderTodo(); refreshStats(); toast("已撤销删除");
   }});
+  return true;
 }
 $("recentList").addEventListener("click", e=>{
   const b = e.target.closest("[data-del]");
@@ -3960,7 +4331,8 @@ $("goalEdit").onclick=async ()=>{
   if(v===null) return;
   const n = parseInt(v,10);
   if(!(n>=10 && n<=600)) return toast("请输入 10–600 之间的整数");
-  S.settings.goal=n; save(); refreshStats(); renderStats(); toast("每日目标已改为 "+n+" 分钟");
+  if(!await mutateArchive(draft=>{draft.settings.goal=n;})) return;
+  refreshStats(); renderStats(); toast("每日目标已改为 "+n+" 分钟");
 };
 
 /* ---------------- 学霸模式：全屏 + 离开判定 ---------------- */
@@ -4011,7 +4383,7 @@ function awayEnd(){
 document.addEventListener("visibilitychange",()=>{ setMotion(); document.hidden? awayStart() : (awayEnd(), checkDone(), render()); });
 /* 别的窗口动了东西：记录者键换了人就当场让位（比下一拍心跳早两秒）；存档写入，空闲窗口直接采用，
    正在计时的窗口先说清楚，免得它下一次 save() 把对方刚记的那几段抹掉。 */
-window.addEventListener("storage",(e)=>{ const k = (e && e.key) || "";
+window.addEventListener("storage",(e)=>{ if(useIndexedDB) return; const k = (e && e.key) || "";
   if(k === OWNER_KEY){ if(!dualReadOnly && ownerHeldByOther()) dualYield(); return; }
   if(k !== STORE_KEY) return;
   if(e.newValue) lastArchive = e.newValue;          // 只读窗口更要记最新原文：它上位时靠这个
@@ -4063,13 +4435,42 @@ function setMotion(){
 }
 
 /* ---------------- 交互绑定 ---------------- */
+async function handleMainDB(){
+  const canPause=S.settings.mode==="normal"||S.settings.allowPause;
+  if(T.status==="idle"){
+    if(S.settings.mode==="xueba") requestFs();
+    return startDB(T.kind);
+  }
+  if(T.status==="run"){
+    if(!canPause){ toast("严格模式不能暂停，只能结束并写理由"); return tryEnd(); }
+    pause();
+    return true;
+  }
+  return resumeDB();
+}
+async function handleSkipDB(){
+  if(T.status==="idle"){ const nk=nextKind(T.kind); T.kind=nk; T.total=secsFor(nk); render(); return true; }
+  if(T.kind==="focus"&&usedSec()>20&&S.settings.mode!=="normal"){ openReason(); return true; }
+  if(T.status==="run"&&usedSec()>=T.total) return completeDB();
+  if(T.kind==="focus"){
+    const needsRecord=usedSec()>=5;
+    const settled=await skipFocusRecord();
+    if(!settled&&needsRecord) return false;
+  }else if(usedSec()>=5){ return abortDB("跳过"); }
+  const next=nextKind(T.kind);
+  if(!await stopAllDB()) return false;
+  T.kind=next; T.total=secsFor(next); renderAll();
+  return true;
+}
 $("btnMain").onclick=()=>{
+  if(useIndexedDB) return handleMainDB();
   const canPause = S.settings.mode==="normal" || S.settings.allowPause;
   if(T.status==="idle"){ if(S.settings.mode==="xueba") requestFs(); start(T.kind); }
   else if(T.status==="run"){ if(!canPause){ toast("严格模式不能暂停，只能结束并写理由"); tryEnd(); } else pause(); }
   else resume();
 };
 $("btnSkip").onclick=()=>{
+  if(useIndexedDB) return handleSkipDB();
   if(T.status==="idle"){ const nk=nextKind(T.kind); T.kind=nk; T.total=secsFor(nk); render(); return; }
   if(T.kind==="focus" && usedSec()>20 && S.settings.mode!=="normal") return openReason();
   if(T.status==="run" && usedSec()>=T.total) return complete();
@@ -4093,7 +4494,7 @@ $("btnReset").onclick=async ()=>{
     if(T.status==="idle" || T.sid!==sid) return toast("原计时段已变化，本次确认未作用于新计时");
     if(keep) return abort("重置");
   }
-  stopAll(); save();
+  await stopAll();
 };
 
 /* ---------------- 通用问答弹窗 ---------------- */
@@ -4195,9 +4596,10 @@ $("tabbar").querySelectorAll("button").forEach(b=>b.onclick=()=>go(b.dataset.p))
 // 设置页控件
 function bindNum(id,key,min,max,after){
   const el=$(id); el.value=S.settings[key];
-  el.onchange=()=>{ let v=parseInt(el.value,10); if(isNaN(v)) v=S.settings[key];
-    v=Math.min(max,Math.max(min,v)); el.value=v; S.settings[key]=v;
-    save(); after&&after(); refreshStats(); render(); };
+  el.onchange=async()=>{ let v=parseInt(el.value,10); if(isNaN(v)) v=S.settings[key];
+    v=Math.min(max,Math.max(min,v)); el.value=v;
+    if(!await mutateArchive(draft=>{draft.settings[key]=v;})){el.value=S.settings[key];return;}
+    after&&after(); refreshStats(); render(); };
 }
 bindNum("sFocus","focus",1,240,()=>{ if(T.status==="idle"&&T.kind==="focus"){T.total=S.settings.focus*60;} renderPresets(); });
 bindNum("sShort","short",1,60,()=>{ if(T.status==="idle"&&T.kind==="short") T.total=secsFor("short"); });
@@ -4214,24 +4616,32 @@ function bindSwitch(id,key,after){
   const el=$(id);
   const sync=()=>syncSwitchUI(id,key);
   sync();
-  el.onclick=()=>{ S.settings[key]=!S.settings[key]; sync(); save(); after&&after(); refreshStats(); };
+  el.onclick=async()=>{
+    const value=!S.settings[key];
+    if(!await mutateArchive(draft=>{draft.settings[key]=value;})){sync();return;}
+    sync(); after&&after(); refreshStats();
+  };
 }
 bindSwitch("sAuto","autoNext"); bindSwitch("sAllowPause","allowPause"); bindSwitch("sNoiseFocusOnly","noiseFocusOnly",()=>setNoise(true));
 bindSwitch("sSimple","simple",()=>render());
 bindSwitch("sDark","dark",()=>applyTheme());
 /* 通知不能只改一个布尔：没有权限时开关打开了也发不出。开的时候当场申请，
    被拒就把开关退回去并说清楚去哪开——否则用户会以为"开了却没提醒"是应用坏了。 */
-bindSwitch("sNotify","notify",()=>{
+bindSwitch("sNotify","notify",async()=>{
   if(!S.settings.notify) return;
-  if(!("Notification" in window)){ S.settings.notify=false; syncSwitchUI("sNotify","notify"); save(); return toast("这个窗口不支持系统通知"); }
+  const disable=async message=>{
+    await mutateArchive(draft=>{draft.settings.notify=false;});
+    syncSwitchUI("sNotify","notify");
+    if(message)toast(message);
+  };
+  if(!("Notification" in window)) return disable("这个窗口不支持系统通知");
   if(Notification.permission==="granted") return toast("桌面通知已开启");
-  if(Notification.permission==="denied"){ S.settings.notify=false; syncSwitchUI("sNotify","notify"); save(); return toast("系统通知权限被拒绝，请在系统设置里允许后再开"); }
-  Notification.requestPermission().then(p=>{
-    if(p!=="granted"){
-      S.settings.notify=false; syncSwitchUI("sNotify","notify"); save();
-      toast("没有拿到通知权限，开关已关回去");
-    } else toast("桌面通知已开启");
-  }).catch(()=>{ S.settings.notify=false; syncSwitchUI("sNotify","notify"); save(); });
+  if(Notification.permission==="denied") return disable("系统通知权限被拒绝，请在系统设置里允许后再开");
+  try{
+    const permission=await Notification.requestPermission();
+    if(permission!=="granted") return disable("没有拿到通知权限，开关已关回去");
+    toast("桌面通知已开启");
+  }catch(_){ await disable("没有拿到通知权限，开关已关回去"); }
 });
 function hexRgb(h){ const n=parseInt(String(h).replace("#",""),16); return ((n>>16)&255)+","+((n>>8)&255)+","+(n&255); }
 function applyTheme(){
@@ -4268,9 +4678,10 @@ function renderBgTiles(){
       return `<button type="button" class="bgtile ${p.light?"light":""}" data-b="${k}" role="radio" aria-checked="false" title="${p.nm}">`
         + `<i style="background:${p.prev}"></i><em>${p.nm}</em></button>`;
     }).join("");
-    box.querySelectorAll(".bgtile").forEach(b=>b.onclick=()=>{
+    box.querySelectorAll(".bgtile").forEach(b=>b.onclick=async()=>{
       const v=b.dataset.b; if(!POSTERS[v]) return;
-      S.settings.bg=v; save(); applyTheme();
+      if(!await mutateArchive(draft=>{draft.settings.bg=v;})) return;
+      applyTheme();
       toast("背景："+POSTERS[v].nm+(DARK_POSTERS.indexOf(v)>=0?" · 深色界面":""));
     });
   }
@@ -4298,63 +4709,115 @@ function updateVolLabels(){
   if($("sVolVal")) $("sVolVal").textContent = Math.round(S.settings.vol)+"%";
   if($("sNoiseVolVal")) $("sNoiseVolVal").textContent = Math.round(S.settings.noiseVol)+"%";
 }
-$("sSound").value=S.settings.sound; $("sSound").onchange=e=>{S.settings.sound=e.target.value;save();playAlarm();};
-$("sVol").value=S.settings.vol; $("sVol").oninput=e=>{S.settings.vol=+e.target.value;saveSoon();updateVolLabels();};
-$("sNoise").value=S.settings.noise; $("sNoise").onchange=e=>{S.settings.noise=e.target.value;save();setNoise(true);};
-$("sNoiseVol").value=S.settings.noiseVol; $("sNoiseVol").oninput=e=>{S.settings.noiseVol=+e.target.value;saveSoon();updateVolLabels();setNoiseVol();};
+$("sSound").value=S.settings.sound; $("sSound").onchange=async e=>{
+  const value=e.target.value;
+  if(!await mutateArchive(draft=>{draft.settings.sound=value;})){e.target.value=S.settings.sound;return;}
+  playAlarm();
+};
+$("sVol").value=S.settings.vol; $("sVol").oninput=e=>{
+  const value=+e.target.value; updateVolLabels();
+  if(useIndexedDB) commitSoon(draft=>{draft.settings.vol=value;}); else {S.settings.vol=value;saveSoon();}
+}; $("sVol").onchange=()=>{if(useIndexedDB)flushPendingCommit();};
+$("sNoise").value=S.settings.noise; $("sNoise").onchange=async e=>{
+  const value=e.target.value;
+  if(!await mutateArchive(draft=>{draft.settings.noise=value;})){e.target.value=S.settings.noise;return;}
+  setNoise(true);
+};
+$("sNoiseVol").value=S.settings.noiseVol; $("sNoiseVol").oninput=e=>{
+  const value=+e.target.value; updateVolLabels(); setNoiseVol();
+  if(useIndexedDB) commitSoon(draft=>{draft.settings.noiseVol=value;}); else {S.settings.noiseVol=value;saveSoon();}
+}; $("sNoiseVol").onchange=()=>{if(useIndexedDB)flushPendingCommit();};
 updateVolLabels();
-$("sMotto").value=S.settings.motto; $("sMotto").oninput=e=>{S.settings.motto=e.target.value.slice(0,24);saveSoon();$("mottoStrip").textContent=S.settings.motto;};
-$("sPresets").value=S.settings.presets; $("sPresets").onchange=e=>{
-  S.settings.presets = e.target.value.split(/[,，\s]+/).filter(s=>/^\d{1,3}$/.test(s)).map(Number).filter(n=>n>=1&&n<=240).join(",");
-  e.target.value=S.settings.presets; save(); renderPresets();
+$("sMotto").value=S.settings.motto; $("sMotto").oninput=e=>{
+  const value=e.target.value.slice(0,24); $("mottoStrip").textContent=value;
+  if(useIndexedDB) commitSoon(draft=>{draft.settings.motto=value;}); else {S.settings.motto=value;saveSoon();}
+}; $("sMotto").onchange=()=>{if(useIndexedDB)flushPendingCommit();};
+$("sPresets").value=S.settings.presets; $("sPresets").onchange=async e=>{
+  const value=e.target.value.split(/[,，\s]+/).filter(s=>/^\d{1,3}$/.test(s)).map(Number).filter(n=>n>=1&&n<=240).join(",");
+  if(!await mutateArchive(draft=>{draft.settings.presets=value;})){e.target.value=S.settings.presets;return;}
+  e.target.value=value; renderPresets();
 };
 $("swatchRow").innerHTML = Object.keys(ACCENTS).map(k=>`<button type="button" class="swatch" data-k="${k}"`+
   ` aria-label="${esc(ACCENT_NAMES[k]||k)}" aria-pressed="false" title="${esc(ACCENT_NAMES[k]||k)}" style="background:${ACCENTS[k]}"></button>`).join("");
-$("swatchRow").querySelectorAll(".swatch").forEach(s=>s.onclick=()=>{ S.settings.accent=s.dataset.k; save(); applyTheme(); });
-$("segFont").querySelectorAll(".pill").forEach(b=>b.onclick=()=>{
+$("swatchRow").querySelectorAll(".swatch").forEach(s=>s.onclick=async()=>{
+  if(!await mutateArchive(draft=>{draft.settings.accent=s.dataset.k;})) return;
+  applyTheme();
+});
+$("segFont").querySelectorAll(".pill").forEach(b=>b.onclick=async()=>{
   if(S.settings.font===b.dataset.v) return;
-  S.settings.font=b.dataset.v; save(); renderFontSeg(); applyZoom(); toast("字体："+b.textContent.trim());
+  if(!await mutateArchive(draft=>{draft.settings.font=b.dataset.v;})) return;
+  renderFontSeg(); applyZoom(); toast("字体："+b.textContent.trim());
 });
 $("sAllowPause").title="严格模式是否允许暂停";
 
 // 严格模式禁止暂停时，主按钮变成"结束"入口（已在 btnMain 里处理）
 
 // 导入导出
-$("btnExport").onclick=()=>{
-  const recovery = loadWriteProtected && corruptRaw !== null;
+function downloadText(text,name,type){
+  const blob=new Blob([text],{type});
+  const a=document.createElement("a"); a.href=URL.createObjectURL(blob); a.download=name;
+  a.click(); setTimeout(()=>URL.revokeObjectURL(a.href),3000);
+}
+async function exportDB(){
+  if(loadWriteProtected&&corruptRaw!==null){
+    downloadText(corruptRaw,"番茄闹钟坏档原文-"+dayKey(new Date())+".json","application/json");
+    toast("已导出坏档原文，写保护仍然有效"); return;
+  }
+  try{
+    const all=await dataDB.exportAll();
+    const archive={...all.archive,sessions:all.sessions,handoffReceipts:all.receipts};
+    downloadText(JSON.stringify(archive,null,2),"番茄闹钟备份-"+dayKey(new Date())+".json","application/json");
+    toast("已导出完整备份（"+all.sessions.length+" 条记录）");
+  }catch(err){ toast("导出失败："+err.message+"；请勿关闭或删除原数据"); }
+}
+function exportLegacy(){
+  if(loadWriteProtected&&corruptRaw!==null){
+    downloadText(corruptRaw,"番茄闹钟坏档原文-"+dayKey(new Date())+".json","application/json");
+    toast("已导出坏档原文，请保留文件后再修复；写保护仍然有效"); return;
+  }
   let exported;
-  try{ exported=recovery ? null : archiveForExport(); }
+  try{ exported=archiveForExport(); }
   catch(err){ toast("导出失败："+err.message+"；请勿关闭或删除原数据"); return; }
-  const blob=new Blob([recovery ? corruptRaw : JSON.stringify(exported.archive,null,2)],{type:"application/json"});
-  const a=document.createElement("a"); a.href=URL.createObjectURL(blob);
-  a.download=(recovery ? "番茄闹钟坏档原文-" : "番茄闹钟备份-")+dayKey(new Date())+".json"; a.click(); setTimeout(()=>URL.revokeObjectURL(a.href),3000);
-  toast(recovery ? "已导出坏档原文，请保留文件后再修复；写保护仍然有效"
-    : "已导出备份文件（不含正在计时的快照）"+(exported.added ? "，含 "+exported.added+" 条待交接记录" : "")
-      +(!exported.readable ? "；部分保全数据无法读取，请勿删除原数据" : ""));
-};
-$("btnImport").onclick=()=>{
-  if(dualReadOnly) return toast("这个窗口只读：导入不会生效。请点横幅上的“我确定要用这个窗口”，或回到记录者窗口导入");
+  downloadText(JSON.stringify(exported.archive,null,2),"番茄闹钟备份-"+dayKey(new Date())+".json","application/json");
+  toast("已导出备份文件（不含正在计时的快照）"+(exported.added?"，含 "+exported.added+" 条待交接记录":"")
+    +(!exported.readable?"；部分保全数据无法读取，请勿删除原数据":""));
+}
+$("btnExport").onclick=()=>useIndexedDB?exportDB():exportLegacy();
+$("btnImport").onclick=async()=>{
+  if(useIndexedDB){
+    if(!dataReady) return toast("数据存储尚未就绪，不能导入");
+    if(await dataDB.timerLockBusy()) return toast("另一个窗口正在计时，请先结束计时再导入");
+  }else if(dualReadOnly) return toast("这个窗口只读：导入不会生效");
   $("fileIn").click();
 };
 $("fileIn").onchange=(e)=>{
-  if(dualReadOnly){ e.target.value=""; return toast("这个窗口只读：导入不会生效"); }
   const f=e.target.files[0]; if(!f) return;
   const r=new FileReader();
   r.onload=async ()=>{ try{
-      // 走和读档同一条 mergeSave 通道：手改过的备份（every=0、sessions 十万条、非法枚举）
-      // 会被夹进合法区间，而不是原样灌进运行中的 S。
-      const data = JSON.parse(r.result);
-      // 现有备份 ver=2；无版本号及旧版仍走原净化规则，只拒绝明确高于本版的版本（含数字字符串）。
-      if(data && Number(data.ver) > DEF.ver){ toast("备份版本高于当前程序，请用较新版本恢复；当前数据未改动"); return; }
-      const m = mergeSave(data);
-      /* 导入是覆盖式的：先把"会被换成什么"摊开，再问一次。文件读出来就问，用户还有反悔的余地。 */
-      const text = "将用备份覆盖当前数据："+m.tasks.length+" 个任务、"+m.sessions.length+" 条专注记录、"+m.collections.length+" 个待办集。"
-        + (T.status!=="idle" ? " 正在计时的那一段会被结束。" : "")
-        + " 此操作无法撤销，建议先点“导出”留一份现在的。";
-      if(!(await ask({title:"恢复备份", text, ok:"覆盖并恢复", danger:true}))){ toast("已取消导入"); return; }
-      /* ask 可能挂起很久：确认后重新检查写权。覆盖导入结束当前段，但不是丢弃该段的许可。
-         不改变 T 的累计账，先独立保全；导入提交失败时旧 S/T/RT 保持原样。 */
-      if(dualReadOnly || loadWriteProtected || ownerSlot().id!==WIN_ID){
+      const data=JSON.parse(r.result);
+      if(data&&Number(data.ver)>DEF.ver){ toast("备份版本高于当前程序，请用较新版本恢复；当前数据未改动"); return; }
+      const m=mergeSave(data);
+      const count=Array.isArray(data.sessions)?data.sessions.length:m.sessions.length;
+      const text="将用备份覆盖当前数据："+m.tasks.length+" 个任务、"+count+" 条专注记录、"+m.collections.length+" 个待办集。"
+        +(T.status!=="idle"?" 正在计时的那一段会被结束。":"")
+        +" 导入前会自动创建回滚备份。";
+      if(!(await ask({title:"恢复备份",text,ok:"覆盖并恢复",danger:true}))){ toast("已取消导入"); return; }
+      if(useIndexedDB){
+        if(!dataReady||loadWriteProtected) return toast("恢复备份未保存：存储尚未就绪或原档受保护");
+        const fullArchive={...m,sessions:Array.isArray(data.sessions)?data.sessions:m.sessions,
+          handoffReceipts:Array.isArray(data.handoffReceipts)?data.handoffReceipts:m.handoffReceipts};
+        const done=await withExclusiveTimerLock(async()=>{
+          const backup=await dataDB.createBackup("before-import");
+          if(!backup.ok){toast("恢复备份未保存：无法创建回滚备份");return false;}
+          if(!await replaceAll(fullArchive,{clearRuntime:true,preserveAllSessions:true})) return false;
+          T.kind="focus"; clearTimerMemory();
+          return true;
+        });
+        if(!done) return;
+        await dataDB.releaseTimerLock();
+        applySettingsToUI(); applyTheme(); applyZoom(); renderAll(); toast("已恢复备份"); return;
+      }
+      if(dualReadOnly||loadWriteProtected||ownerSlot().id!==WIN_ID){
         toast("恢复备份未保存：写权已变化或原档受保护；当前数据与计时未改动"); return;
       }
       if(T.status!=="idle"){
@@ -4363,17 +4826,29 @@ $("fileIn").onchange=(e)=>{
         uncommittedSessions.set(rec.id,rec);
         if(!preserveSession(rec)){ toast("恢复备份未保存：当前计时段暂存失败，请先导出；计时未清除"); return; }
       }
-      if(!save(m)){ toast("恢复备份未保存：写权已变化、原档受保护或存储不可用；当前数据与计时未改动"); return; }
-      S = m; stopAll(); statsDirty(); applySettingsToUI(); applyTheme(); applyZoom(); renderAll(); toast("已恢复备份");
+      if(!save(m)){ toast("恢复备份未保存：存储不可用；当前数据与计时未改动"); return; }
+      S=m; stopAll(); statsDirty(); applySettingsToUI(); applyTheme(); applyZoom(); renderAll(); toast("已恢复备份");
     }catch(err){ toast("恢复备份失败："+err.message+"；原数据未清除"); } };
   r.readAsText(f); e.target.value="";
 };
 $("btnWipe").onclick=async ()=>{
-  /* 只读窗口里 save() 是空操作：以前这里照样弹"已恢复初始状态"，是假成功。
-     直接拦在入口，别让用户以为数据清了。 */
-  if(dualReadOnly) return toast("这个窗口只读：清空不会生效。请点横幅上的“我确定要用这个窗口”，或回到记录者窗口操作");
-  if(!(await ask({title:"清空全部数据", text:"所有任务、统计和设置都会删除，且无法撤销。建议先导出备份。", ok:"清空", danger:true}))) return;
-  // stopAll() 负责把正在跑的计时段、白噪音、离开计数一起清掉，光重置 kind/total 会留下一段还在走的计时
+  if(useIndexedDB){
+    if(!dataReady) return toast("数据存储尚未就绪，不能清空");
+    if(await dataDB.timerLockBusy()) return toast("另一个窗口正在计时，请先结束计时再清空");
+  }else if(dualReadOnly) return toast("这个窗口只读：清空不会生效");
+  if(!(await ask({title:"清空全部数据",text:"所有任务、统计和设置都会删除。清空前会自动创建一份回滚备份。",ok:"清空",danger:true}))) return;
+  if(useIndexedDB){
+    const done=await withExclusiveTimerLock(async()=>{
+      const backup=await dataDB.createBackup("before-wipe");
+      if(!backup.ok){toast("清空未执行：无法创建回滚备份");return false;}
+      if(!await replaceAll(clone(DEF),{clearRuntime:true})) return false;
+      T.kind="focus"; clearTimerMemory();
+      return true;
+    });
+    if(!done) return;
+    await dataDB.releaseTimerLock();
+    applySettingsToUI(); applyTheme(); applyZoom(); renderAll(); toast("已恢复初始状态；回滚备份已保留"); return;
+  }
   S=clone(DEF); T.kind="focus"; statsDirty(); stopAll(); save(); applySettingsToUI(); applyTheme(); applyZoom(); renderAll(); toast("已恢复初始状态"); };
 
 function applySettingsToUI(){
@@ -4464,22 +4939,33 @@ function closePick(){
   setTimeout(()=>{ if(b&&document.contains(b)&&b.focus) b.focus(); },0);
 }
 $("pickList").addEventListener("scroll",()=>syncScrollFade($("pickList")),{passive:true});
-$("pickList").addEventListener("click",e=>{
+$("pickList").addEventListener("click",async e=>{
   const b=e.target.closest("[data-id]"); if(!b) return;
-  S.activeTaskId = S.activeTaskId===b.dataset.id ? null : b.dataset.id;
-  save(); renderPickList(); renderTodo(); render();
+  const active=S.activeTaskId===b.dataset.id?null:b.dataset.id;
+  if(!await mutateArchive(draft=>{draft.activeTaskId=active;})) return;
+  renderPickList(); renderTodo(); render();
 });
 $("pickSearch").oninput=()=>{ renderPickList(); $("pickList").scrollTop=0; syncScrollFade($("pickList")); };
-$("curTask").onclick=openPick;
-$("pickNone").onclick=()=>{ S.activeTaskId=null; save(); renderTodo(); render(); closePick(); toast("已取消任务关联"); };
+$("curTask").onclick=()=>{
+  if(T.status!=="idle") return toast("本段任务已固定；下一段开始前可以更换");
+  openPick();
+};
+$("pickNone").onclick=async()=>{
+  if(!await mutateArchive(draft=>{draft.activeTaskId=null;})) return;
+  renderTodo(); render(); closePick(); toast("已取消任务关联");
+};
 $("pickClose").onclick=closePick;
 
 /* ---------------- 计时中的快捷动作 ---------------- */
-$("btnPlus5").onclick=()=>{
+$("btnPlus5").onclick=async()=>{
   if(T.status==="idle") return toast("先开始一段专注");
   if(T.kind!=="focus") return toast("只有专注段可以加时");
   if(S.settings.timing!=="count") return toast("倒计时模式下才能加时");
-  T.total += 300; saveRT(); render();
+  const previous=T.total; T.total+=300;
+  if(useIndexedDB){
+    if(!await saveRT()){T.total=previous;render();return;}
+  }else saveRT();
+  render();
   toast("已加 5 分钟，本段共 "+Math.round(T.total/60)+" 分钟");
 };
 $("btnEndNow").onclick=()=>tryEnd();
@@ -4531,13 +5017,16 @@ function celebrate(){
   };
   requestAnimationFrame(step);
 }
-function maybeGoalHit(){
+async function maybeGoalHit(){
   const k=dayKey(new Date()), goal=Math.max(10,S.settings.goal||120);
   const today=stats().dayMin.get(k)||0;
-  if(today<goal || S.lastGoalDay===k) return;
-  S.lastGoalDay=k; save();
+  if(today<goal || S.lastGoalDay===k) return false;
+  if(useIndexedDB){
+    if(!await commitChange(draft=>{draft.lastGoalDay=k;})) return false;
+  }else{ S.lastGoalDay=k; save(); }
   toast("今日目标达成："+Math.round(today)+" 分钟，收工也理直气壮 🎉", 4600);
   celebrate();
+  return true;
 }
 
 /* ---------------- 命令面板 ---------------- */
@@ -4561,6 +5050,13 @@ function newTaskNow(){
   go("todo");
   setTimeout(()=>{ const i=$("newTask"); if(i){ i.focus(); i.select(); } },40);
 }
+async function toggleSound(){
+  const value=S.settings.sound==="none"?"classic":"none";
+  if(!await mutateArchive(draft=>{draft.settings.sound=value;})) return false;
+  $("sSound").value=value;
+  toast("提示音："+(value==="none"?"静音":"已开启"));
+  return true;
+}
 function cmdItems(){
   const mute = S.settings.sound==="none";
   const items = [
@@ -4571,7 +5067,7 @@ function cmdItems(){
     {label:"加 5 分钟",sub:"计时",icon:CI.plus,
      cond:()=>T.status!=="idle"&&T.kind==="focus"&&S.settings.timing==="count",run:()=>$("btnPlus5").click()},
     {label:"沉浸模式",sub:"视图",key:"Z",icon:CI.eye,run:toggleZen},
-    {label:"选择当前任务…",sub:"任务",icon:CI.task,run:openPick,cond:()=>T.status!=="idle"},
+    {label:"选择下一段任务…",sub:"任务",icon:CI.task,run:openPick,cond:()=>T.status==="idle"},
     {label:"新建任务",sub:"任务",key:"N",icon:CI.plus,run:newTaskNow},
     {label:"到番茄钟",sub:"页面 · 3",key:"3",icon:CI.play,run:()=>go("timer")},
     {label:"到待办",sub:"页面 · 1",key:"1",icon:CI.nav,run:()=>go("todo")},
@@ -4579,11 +5075,8 @@ function cmdItems(){
     {label:"到数据统计",sub:"页面 · 4",key:"4",icon:CI.nav,run:()=>go("stat")},
     {label:"到我的",sub:"页面 · 5",key:"5",icon:CI.nav,run:()=>go("me")},
     {label:"深色模式："+(S.settings.dark?"开":"关"),sub:"设置",icon:CI.moon,kw:"主题 夜",
-     run:()=>{ S.settings.dark=!S.settings.dark; save(); syncSwitchUI("sDark","dark"); applyTheme();
-       toast("深色模式："+(S.settings.dark?"已开启":"已关闭")); }},
-    {label:"提示音："+(mute?"静音":"开启"),sub:"设置",icon:CI.moon,kw:"声音 静音",
-     run:()=>{ S.settings.sound=mute?"classic":"none"; save(); $("sSound").value=S.settings.sound;
-       toast("提示音："+(mute?"已开启":"静音")); }},
+     run:async()=>{const value=!S.settings.dark;if(!await mutateArchive(draft=>{draft.settings.dark=value;}))return;syncSwitchUI("sDark","dark");applyTheme();toast("深色模式："+(value?"已开启":"已关闭"));}},
+    {label:"提示音："+(mute?"静音":"开启"),sub:"设置",icon:CI.moon,kw:"声音 静音",run:toggleSound},
     {label:"每日专注目标："+Math.max(10,S.settings.goal||120)+" 分钟",sub:"设置",icon:CI.target,kw:"goal 目标",
      run:()=>$("goalEdit").click()},
     {label:"导出备份（JSON）",sub:"数据",icon:CI.download,run:()=>$("btnExport").click()},
@@ -4593,7 +5086,7 @@ function cmdItems(){
   ];
   Object.keys(POSTERS).forEach(k=>{
     items.push({label:"背景 · "+POSTERS[k].nm,sub:DARK_POSTERS.indexOf(k)>=0?"深色海报":"浅色海报",icon:CI.eye,kw:"背景 海报",
-      run:()=>{ S.settings.bg=k; save(); applyTheme(); toast("背景："+POSTERS[k].nm); }});
+      run:async()=>{if(!await mutateArchive(draft=>{draft.settings.bg=k;}))return;applyTheme();toast("背景："+POSTERS[k].nm);}});
   });
   return items;
 }
@@ -4619,10 +5112,10 @@ function paintCmdSel(){
   if(cur && cur.scrollIntoView) cur.scrollIntoView({block:"nearest"});
   syncScrollFade($("cmdList"));
 }
-function runCmd(i){
+async function runCmd(i){
   const a=cmdShown[i]; if(!a) return;
   closeCmd();
-  try{ a.run(); }catch(e){}
+  try{ await a.run(); }catch(error){ toast("操作失败："+(error&&error.message?error.message:String(error))); }
 }
 let cmdBack=null;
 function openCmd(){
@@ -4686,7 +5179,7 @@ $("meName").onclick=async ()=>{
   const v = await ask({title:"你的昵称", input:S.settings.name||"学习的人", ok:"保存",
     text:"显示在“我的”页；按 Esc 取消。"});
   if(!v) return;
-  S.settings.name=v.slice(0,20); save();
+  if(!await mutateArchive(draft=>{draft.settings.name=v.slice(0,20);})) return;
   $("meNameText").textContent=S.settings.name; renderHeader(); toast("昵称已更新");
 };
 function csvCell(v){
@@ -4699,9 +5192,9 @@ function csvCell(v){
   if(/^[\s\u00A0]*[=+\-@]|^[\t\r]/.test(s)) s="'"+s;
   return /[",\n\r]/.test(s) ? '"'+s.replace(/"/g,'""')+'"' : s;
 }
-$("btnCsv").onclick=()=>{
+$("btnCsv").onclick=async()=>{
   const rows=[["日期","时间","类型","状态","分钟","任务","理由","跨零点分账"]];
-  const list=S.sessions.slice().sort((a,b)=>(Number(a.ts)||0)-(Number(b.ts)||0));
+  const list=(useIndexedDB?(await dataDB.exportAll()).sessions:S.sessions).slice().sort((a,b)=>(Number(a.ts)||0)-(Number(b.ts)||0));
   for(const x of list){
     /* 跨零点记录：day/hour 记的是起表时刻，CSV 的日期/时间也必须同源；
        拿 ts（结束时刻）会拼出 "2026-11-12, 00:20" 这种"昨晚凌晨"的错觉。
@@ -4765,7 +5258,7 @@ document.addEventListener("keydown",e=>{
   else if(e.key==="Enter"){ e.preventDefault(); $("btnMain").click(); }
   else if(e.key==="e"||e.key==="E"){ tryEnd(); }
   else if(e.key==="s"||e.key==="S"){ if(T.status!=="idle") $("btnSkip").click(); }
-  else if(e.key==="m"||e.key==="M"){ S.settings.sound = S.settings.sound==="none"?"classic":"none"; save(); $("sSound").value=S.settings.sound; toast("提示音："+(S.settings.sound==="none"?"静音":"已开启")); }
+  else if(e.key==="m"||e.key==="M"){ toggleSound(); }
   else if(e.key==="z"||e.key==="Z"){ toggleZen(); }
   else if(e.key==="n"||e.key==="N"){ e.preventDefault(); newTaskNow(); }
   else if(e.key==="?"){ e.preventDefault(); openKeys(); }
@@ -4784,18 +5277,26 @@ document.body.dataset.zen="0"; setOpts(false);
 $("arc").setAttribute("stroke-dasharray", CIRC.toFixed(1));   // 常量，启动写一次就够
 $("arcGloss").setAttribute("stroke-dasharray", GLOSS_CIRC.toFixed(1));
 T.total=secsFor("focus");
-/* 上次关机时还在跑的那一段：按"暂停"姿态回来，离线的时间一律不计入专注。 */
-const _rt = restoreRT();
-renderAll();
-if(loadWriteProtected) toast(corruptRaw !== null
-  ? "坏档原文未能另存，已开启存档写保护；请点“导出”保留原文，修复前不会覆盖原档"
-  : "无法读取原存档，已开启存档写保护；请恢复存储访问后重新打开");
-else if(rtNeedsReview) toast("上次计时待核查：部分交接保全无法读取，未恢复计时；原快照仍保留，请恢复存储读取后重新打开",6000);
-else if(_rt) toast("已恢复上次计时（暂停中）");
-else if(loadCorrupt) toast("之前的存档读不出来，已另存为备份，本次按初始数据启动");
-else if(handoffSnapshot().records.length) toast("发现待交接的专注记录；点“导出”可取回合并备份，恢复前保全件不会删除",6000);
+if(useIndexedDB){
+  renderAll();
+  initData();
+}else{
+  /* 旧存储真值表仍走同步路径，用来验证迁移前行为。 */
+  const _rt = restoreRT();
+  renderAll();
+  if(loadWriteProtected) toast(corruptRaw !== null
+    ? "坏档原文未能另存，已开启存档写保护；请点“导出”保留原文，修复前不会覆盖原档"
+    : "无法读取原存档，已开启存档写保护；请恢复存储访问后重新打开");
+  else if(rtNeedsReview) toast("上次计时待核查：部分交接保全无法读取，未恢复计时；原快照仍保留，请恢复存储读取后重新打开",6000);
+  else if(_rt) toast("已恢复上次计时（暂停中）");
+  else if(loadCorrupt) toast("之前的存档读不出来，已另存为备份，本次按初始数据启动");
+  else if(handoffSnapshot().records.length) toast("发现待交接的专注记录；点“导出”可取回合并备份，恢复前保全件不会删除",6000);
+}
 // 窗口关掉/被系统回收前，把存档和进行时段刷进本机存储，再释放写权
-window.addEventListener("pagehide",()=>{ flushSave(); saveRT(); releaseOwner(); });
+window.addEventListener("pagehide",()=>{
+  if(useIndexedDB){ flushPendingCommit(); saveRuntimeSnapshot(); dataDB.releaseTimerLock(); }
+  else { flushSave(); saveRT(); releaseOwner(); }
+});
 // 滚动过一点才给底栏加投影：静止在顶部时它是"贴在内容上"的，不该有阴影
 $("main").addEventListener("scroll",()=>{ const v = $("main").scrollTop>4 ? "1" : "0";
   if(document.body.dataset.scrolled!==v) document.body.dataset.scrolled = v; }, {passive:true});
@@ -4803,7 +5304,7 @@ $("hdrDate").addEventListener("keydown",e=>{ if(e.key==="Enter"||e.key===" "){ e
 // 支持 #timer #todo #set #stat #me 直达某一页（快捷方式可以分图标进入）
 const _h = (location.hash||"").replace(/^#/,"");
 if(["todo","timer","set","stat","me"].includes(_h)) go(_h);
-try{ if(!localStorage.getItem(STORE_KEY)) save(); }catch(e){}
+if(!useIndexedDB) try{ if(!localStorage.getItem(STORE_KEY)) save(); }catch(e){}
 /* 统计页预热：挑开机后的空闲档做，不跟首屏抢时间 */
 scheduleWarm(700);
 // 过了午夜才需要重算：日期抬头、连续天数（streak 是按今天往前数的）、热力图最后一列都跟"今天是谁"有关
