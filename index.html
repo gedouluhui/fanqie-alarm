@@ -1957,8 +1957,110 @@ class FanqieDB {
       });
     });
   }
+  receiptFor(session){
+    return {id:session.id,type:session.type,startTs:Number(session.startTs)||Number(session.ts)||0,
+      minutes:Math.max(0,Number(session.minutes)||0),done:session.status==="done"};
+  }
+  sameSession(a,b){
+    return a&&b&&a.type===b.type&&(Number(a.startTs)||Number(a.ts)||0)===(Number(b.startTs)||Number(b.ts)||0)
+      &&(a.taskId||null)===(b.taskId||null);
+  }
+  async writeSession(store,session){
+    const key="session:"+session.id;
+    const prior=await this.request(store,"get",key);
+    if(prior&&!this.sameSession(prior,session)) throw new Error("同一记录 ID 的归属冲突，需核查原数据");
+    const priorReceipt=await this.request(store,"get","receipt:"+session.id);
+    const usePrior=priorReceipt&&(priorReceipt.minutes>Number(session.minutes)
+      ||(priorReceipt.minutes===Number(session.minutes)&&priorReceipt.done&&session.status!=="done"));
+    const value=usePrior?prior:session;
+    const receipt=this.receiptFor(value);
+    if(priorReceipt){
+      receipt.minutes=Math.max(priorReceipt.minutes,receipt.minutes);
+      receipt.done=priorReceipt.done||receipt.done;
+    }
+    const {key:ignoredKey,...payload}=value;
+    store.put({key,...payload});
+    store.put({key:"receipt:"+session.id,...receipt});
+    return value;
+  }
+  async recomputeArchive(store,archive,affectedTasks){
+    const sessions=await this.request(store.index("sessions-by-start"),"getAll");
+    for(const taskId of affectedTasks){
+      const task=archive.tasks.find(t=>t.id===taskId);
+      if(!task) continue;
+      const records=await this.request(store.index("sessions-by-task"),"getAll",IDBKeyRange.only(taskId));
+      task.focusMin=Math.round(records.filter(x=>x.type==="focus").reduce((sum,x)=>sum+(Number(x.minutes)||0),0)*10)/10;
+      task.donePomo=records.filter(x=>x.type==="focus"&&x.status==="done").length;
+    }
+    let cycle=0;
+    for(const session of sessions){
+      if(session.type==="long"&&session.status==="done") cycle=0;
+      else if(session.type==="focus"&&session.status==="done") cycle++;
+    }
+    archive.cycle=cycle;
+    archive.sessions=sessions.slice().sort((a,b)=>(Number(b.ts)||0)-(Number(a.ts)||0)).slice(0,4000);
+    const records=await this.request(store,"getAll");
+    archive.handoffReceipts=records.filter(x=>x.key.startsWith("receipt:")).map(({key,...value})=>value).slice(-50000);
+  }
+  async clearRecordPrefixes(store,prefixes){
+    await new Promise((resolve,reject)=>{
+      const req=store.openCursor();
+      req.onsuccess=()=>{
+        const cursor=req.result;
+        if(!cursor){resolve();return;}
+        if(prefixes.some(prefix=>cursor.key.startsWith(prefix))) cursor.delete();
+        cursor.continue();
+      };
+      req.onerror=()=>reject(req.error);
+    });
+  }
   async applySessionOptions(store,archive,options){
-    void store; void archive; void options;
+    const affected=new Set();
+    let changed=false;
+    if(options.session){
+      const value=await this.writeSession(store,options.session);
+      if(value.taskId) affected.add(value.taskId);
+      changed=true;
+    }
+    if(options.removeSessionId){
+      const key="session:"+options.removeSessionId;
+      const prior=await this.request(store,"get",key);
+      if(prior){
+        const {key:ignoredKey,...payload}=prior;
+        store.put({key:"deleted-session:"+prior.id,...payload});
+        store.delete(key);
+        store.delete("receipt:"+prior.id);
+        if(prior.taskId) affected.add(prior.taskId);
+        changed=true;
+      }
+    }
+    if(options.restoreSessionId){
+      const deletedKey="deleted-session:"+options.restoreSessionId;
+      const prior=await this.request(store,"get",deletedKey);
+      if(prior){
+        const value=await this.writeSession(store,prior);
+        store.delete(deletedKey);
+        if(value.taskId) affected.add(value.taskId);
+        changed=true;
+      }
+    }
+    if(changed) await this.recomputeArchive(store,archive,affected);
+  }
+  async exportAll(){
+    const tx=this.db.transaction("records","readonly");
+    const store=tx.objectStore("records");
+    const [state,runtime,records]=await Promise.all([
+      this.request(store,"get","state"),
+      this.request(store,"get","runtime"),
+      this.request(store,"getAll")
+    ]);
+    const clean=record=>{const {key,...value}=record;return value;};
+    return {
+      archive:state?structuredClone(state.archive):this.defaultArchive(),
+      sessions:records.filter(x=>x.key.startsWith("session:")).map(clean),
+      receipts:records.filter(x=>x.key.startsWith("receipt:")).map(clean),
+      runtime:runtime?clean(runtime):null
+    };
   }
   async commit(recipe,options={}){
     try{
@@ -1982,6 +2084,13 @@ class FanqieDB {
         const store=tx.objectStore("records");
         const prior=await this.request(store,"get","state");
         const normalized=this.normalize(structuredClone(archive));
+        await this.clearRecordPrefixes(store,["session:","receipt:","deleted-session:"]);
+        for(const session of normalized.sessions||[]) await this.writeSession(store,session);
+        for(const receipt of normalized.handoffReceipts||[]){
+          if(!receipt||!receipt.id) continue;
+          store.put({key:"receipt:"+receipt.id,...receipt});
+        }
+        await this.recomputeArchive(store,normalized,new Set((normalized.tasks||[]).map(task=>task.id)));
         const revision=(prior?prior.revision:0)+1;
         store.put({key:"state",revision,archive:normalized,updatedAt:Date.now()});
         return {ok:true,revision,archive:normalized};

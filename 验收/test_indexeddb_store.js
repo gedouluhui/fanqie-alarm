@@ -41,6 +41,49 @@ async function openTestDB(name = "fanqie-test-" + Math.random().toString(36).sli
   return db;
 }
 
+function focusDone(id, minutes, taskId = null) {
+  const startTs = Date.now() - minutes * 60000;
+  return {
+    id,
+    ts: Date.now(),
+    startTs,
+    day: "2026-11-27",
+    hour: 10,
+    type: "focus",
+    minutes,
+    status: "done",
+    taskId,
+    taskTitle: taskId || null
+  };
+}
+
+function restAbort(id, minutes) {
+  return {
+    id,
+    ts: Date.now(),
+    startTs: Date.now() - minutes * 60000,
+    day: "2026-11-27",
+    hour: 10,
+    type: "short",
+    minutes,
+    status: "abort",
+    reason: "跳过"
+  };
+}
+
+function breakDone(id, type, minutes) {
+  return {
+    id,
+    ts: Date.now(),
+    startTs: Date.now() - minutes * 60000,
+    day: "2026-11-27",
+    hour: 10,
+    type,
+    minutes,
+    status: "done"
+  };
+}
+
 function baseArchive() {
   return {
     ver: 2,
@@ -104,5 +147,72 @@ test("replaceArchive swaps the complete archive in one transaction", async () =>
   const result = await db.replaceArchive(replacement);
   assert.equal(result.ok, true);
   assert.deepEqual((await db.getState()).archive.tasks.map(task => task.id), ["new"]);
+  db.close();
+});
+
+test("session commits export the event and its receipt", async () => {
+  const db = await openTestDB();
+  const result = await db.commit(() => {}, { session: focusDone("f1", 25) });
+  assert.equal(result.ok, true);
+  const exported = await db.exportAll();
+  assert.deepEqual(exported.sessions.map(session => session.id), ["f1"]);
+  assert.deepEqual(exported.receipts.map(receipt => receipt.id), ["f1"]);
+  db.close();
+});
+
+test("rest abort does not affect focus success rate", async () => {
+  const db = await openTestDB();
+  await db.commit(() => {}, { session: focusDone("f1", 25) });
+  await db.commit(() => {}, { session: restAbort("r1", 5) });
+  const { sessions } = await db.exportAll();
+  const completed = sessions.filter(session => session.type === "focus" && session.status === "done").length;
+  const aborted = sessions.filter(session => session.type === "focus" && session.status === "abort").length;
+  assert.equal(completed, 1);
+  assert.equal(aborted, 0);
+  db.close();
+});
+
+test("duplicate completion advances cycle exactly once", async () => {
+  const db = await openTestDB();
+  await db.commit(() => {}, { session: focusDone("f1", 25) });
+  await db.commit(() => {}, { session: focusDone("f1", 25) });
+  assert.equal((await db.getState()).archive.cycle, 1);
+  assert.equal((await db.exportAll()).sessions.length, 1);
+  db.close();
+});
+
+test("long break resets cycle in the same transaction", async () => {
+  const db = await openTestDB();
+  for (let i = 0; i < 4; i++) await db.commit(() => {}, { session: focusDone("f" + i, 25) });
+  assert.equal((await db.getState()).archive.cycle, 4);
+  await db.commit(() => {}, { session: breakDone("l1", "long", 15) });
+  assert.equal((await db.getState()).archive.cycle, 0);
+  db.close();
+});
+
+test("task totals are recomputed after delete and restore", async () => {
+  const db = await openTestDB();
+  const archive = baseArchive();
+  archive.tasks.push({ id: "task-1", title: "Task", cid: "c1", focusMin: 0, donePomo: 0 });
+  await db.replaceArchive(archive);
+  await db.commit(() => {}, { session: focusDone("a", 25, "task-1") });
+  await db.commit(() => {}, { removeSessionId: "a" });
+  await db.commit(() => {}, { session: focusDone("b", 25, "task-1") });
+  await db.commit(() => {}, { restoreSessionId: "a" });
+  const state = await db.getState();
+  assert.equal(state.archive.tasks[0].focusMin, 50);
+  assert.equal(state.archive.tasks[0].donePomo, 2);
+  db.close();
+});
+
+test("conflicting reuse of a session id aborts the transaction", async () => {
+  const db = await openTestDB();
+  await db.commit(() => {}, { session: focusDone("same", 25, "task-a") });
+  const before = await db.getState();
+  const conflict = focusDone("same", 25, "task-b");
+  conflict.startTs += 1000;
+  const result = await db.commit(() => {}, { session: conflict });
+  assert.equal(result.ok, false);
+  assert.deepEqual(await db.getState(), before);
   db.close();
 });
