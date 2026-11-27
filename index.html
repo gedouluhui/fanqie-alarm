@@ -1894,6 +1894,103 @@ function load(){
     return clone(DEF);
   }
 }
+class FanqieDB {
+  constructor(options){
+    this.dbName=options.dbName||"fanqie-alarm";
+    this.idb=options.indexedDB||(typeof indexedDB!=="undefined"?indexedDB:null);
+    this.Channel=options.BroadcastChannel||(typeof BroadcastChannel!=="undefined"?BroadcastChannel:null);
+    this.locks=options.locks||(typeof navigator!=="undefined"?navigator.locks:null);
+    this.normalize=options.normalize||(draft=>draft);
+    this.defaultArchive=options.defaultArchive||(()=>({ver:2,settings:{},tasks:[],sessions:[],cycle:0}));
+    this.db=null;
+    this.channel=null;
+  }
+  async open(){
+    if(!this.idb) throw new Error("IndexedDB unavailable");
+    this.db=await new Promise((resolve,reject)=>{
+      const req=this.idb.open(this.dbName,1);
+      req.onupgradeneeded=()=>{
+        const store=req.result.createObjectStore("records",{keyPath:"key"});
+        store.createIndex("sessions-by-day","day");
+        store.createIndex("sessions-by-task","taskId");
+        store.createIndex("sessions-by-start","startTs");
+      };
+      req.onsuccess=()=>resolve(req.result);
+      req.onerror=()=>reject(req.error);
+    });
+    if(this.Channel) this.channel=new this.Channel("fanqie-alarm");
+  }
+  close(){
+    if(this.channel) this.channel.close();
+    if(this.db) this.db.close();
+  }
+  request(store,method,...args){
+    return new Promise((resolve,reject)=>{
+      const req=store[method](...args);
+      req.onsuccess=()=>resolve(req.result);
+      req.onerror=()=>reject(req.error);
+    });
+  }
+  async getState(){
+    const tx=this.db.transaction("records","readonly");
+    const record=await this.request(tx.objectStore("records"),"get","state");
+    return record||{revision:0,archive:this.defaultArchive(),updatedAt:0};
+  }
+  writeTransaction(work){
+    return new Promise((resolve,reject)=>{
+      const tx=this.db.transaction("records","readwrite");
+      let result;
+      let settled=false;
+      tx.oncomplete=()=>{
+        if(settled) return;
+        settled=true;
+        if(this.channel&&result&&result.revision){
+          this.channel.postMessage({type:"state-committed",revision:result.revision});
+        }
+        resolve(result);
+      };
+      tx.onerror=()=>reject(tx.error||new Error("IndexedDB transaction failed"));
+      tx.onabort=()=>reject(tx.error||new Error("IndexedDB transaction aborted"));
+      Promise.resolve().then(()=>work(tx)).then(value=>{result=value;}).catch(error=>{
+        try{tx.abort();}catch(_){}
+        reject(error);
+      });
+    });
+  }
+  async applySessionOptions(store,archive,options){
+    void store; void archive; void options;
+  }
+  async commit(recipe,options={}){
+    try{
+      return await this.writeTransaction(async tx=>{
+        const store=tx.objectStore("records");
+        const prior=await this.request(store,"get","state");
+        const draft=structuredClone(prior?prior.archive:this.defaultArchive());
+        await recipe(draft,store);
+        const archive=this.normalize(draft);
+        const revision=(prior?prior.revision:0)+1;
+        await this.applySessionOptions(store,archive,options);
+        store.put({key:"state",revision,archive,updatedAt:Date.now()});
+        return {ok:true,revision,archive};
+      });
+    }catch(error){return {ok:false,error};}
+  }
+  async replaceArchive(archive,options={}){
+    void options;
+    try{
+      return await this.writeTransaction(async tx=>{
+        const store=tx.objectStore("records");
+        const prior=await this.request(store,"get","state");
+        const normalized=this.normalize(structuredClone(archive));
+        const revision=(prior?prior.revision:0)+1;
+        store.put({key:"state",revision,archive:normalized,updatedAt:Date.now()});
+        return {ok:true,revision,archive:normalized};
+      });
+    }catch(error){return {ok:false,error};}
+  }
+}
+/*__END_DATA_STORE__*/
+
 function save(candidate=S){
   if(dualReadOnly || loadWriteProtected) return false;
   try{
