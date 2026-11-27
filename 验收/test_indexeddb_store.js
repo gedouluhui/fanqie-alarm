@@ -356,6 +356,13 @@ test("automatic backups retain only the newest seven", async () => {
   db.close();
 });
 
+test("daily backup is created only once per day", async () => {
+  const db = await openTestDB();
+  assert.equal((await db.ensureDailyBackup()).ok, true);
+  assert.equal((await db.ensureDailyBackup()).ok, true);
+  assert.equal((await db.listBackups()).length, 1);
+});
+
 test("deleted sessions remain discoverable for recovery", async () => {
   const db = await openTestDB();
   await db.commit(() => {}, { session: focusDone("deleted", 25) });

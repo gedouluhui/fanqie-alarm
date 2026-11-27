@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-ZrvaahTbTrEkA1+I8EQLMBdWxsEIUWtHnZwz3ZdIgIA=' 'sha256-mtYS10jEVSJmsFpvx8pcIAncrdiKmW5gTSOQ/zr7/Go='; style-src 'unsafe-inline'; img-src data: blob:; font-src 'none'; connect-src 'none'; object-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-ZrvaahTbTrEkA1+I8EQLMBdWxsEIUWtHnZwz3ZdIgIA=' 'sha256-48WkZZltZWAOiA9ZoZFIRkzpNbkjFPjsFYnG0lmlYow='; style-src 'unsafe-inline'; img-src data: blob:; font-src 'none'; connect-src 'none'; object-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>番茄闹钟</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23f2413a'/%3E%3Ccircle cx='32' cy='34' r='17' fill='none' stroke='%23fff' stroke-width='5' stroke-dasharray='82 25' transform='rotate(-90 32 34)'/%3E%3Cpath d='M26 16c2-5 10-5 12 0' stroke='%234fae6a' stroke-width='4' fill='none'/%3E%3C/svg%3E">
@@ -2195,6 +2195,33 @@ class FanqieDB {
       });
     }catch(error){return {ok:false,error};}
   }
+  async ensureDailyBackup(){
+    const day=new Date().getFullYear()+"-"+String(new Date().getMonth()+1).padStart(2,"0")+"-"+String(new Date().getDate()).padStart(2,"0");
+    try{
+      return await this.writeTransaction(async tx=>{
+        const store=tx.objectStore("records");
+        const prior=await this.request(store,"get","meta:last-auto-backup");
+        if(prior&&prior.day===day) return {ok:true,created:false};
+        const [state,runtime,records]=await Promise.all([
+          this.request(store,"get","state"),this.request(store,"get","runtime"),this.request(store,"getAll")
+        ]);
+        const clean=record=>{const {key,...value}=record;return value;};
+        const snapshot={
+          archive:state?structuredClone(state.archive):this.defaultArchive(),
+          sessions:records.filter(record=>record.key.startsWith("session:")).map(clean),
+          receipts:records.filter(record=>record.key.startsWith("receipt:")).map(clean),
+          runtime:runtime?clean(runtime):null
+        };
+        const key="backup:"+String(Date.now()).padStart(13,"0")+":"+Math.random().toString(36).slice(2,8);
+        store.put({key,createdAt:Date.now(),reason:"daily",...snapshot});
+        store.put({key:"meta:last-auto-backup",day});
+        const backups=records.filter(record=>record.key.startsWith("backup:")).sort((a,b)=>a.key.localeCompare(b.key));
+        backups.push({key});
+        for(const old of backups.slice(0,Math.max(0,backups.length-7))) store.delete(old.key);
+        return {ok:true,created:true,key};
+      });
+    }catch(error){return {ok:false,error};}
+  }
   async createBackup(reason="manual"){
     try{
       const snapshot=await this.exportAll();
@@ -2329,6 +2356,7 @@ async function commitChange(recipe,options){
     S=result.archive;
     statsDirty();
     renderStorageStatus();
+    if(typeof dataDB.ensureDailyBackup==="function") dataDB.ensureDailyBackup().catch(()=>{});
     return true;
   }catch(error){
     storageOK=false;
@@ -2350,6 +2378,7 @@ async function replaceAll(archive,options){
     S=result.archive;
     statsDirty();
     renderStorageStatus();
+    if(typeof dataDB.ensureDailyBackup==="function") dataDB.ensureDailyBackup().catch(()=>{});
     return true;
   }catch(error){
     storageOK=false;
