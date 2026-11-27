@@ -22,7 +22,7 @@
      两者分开是因为白字直接压在身份色上不过 WCAG AA：实测白字 / #27ae60 只有 2.87:1、
      / #ff7043 只有 2.74:1、/ #f2413a 只有 3.75:1（都不到 4.5:1）。ink 表由脚本对 8 个预设色
      逐色压暗到"白字 ≥4.6:1"求出，既保住红色身份，又让文字达标。 */
-  --accent:#f2413a; --accent-rgb:242,65,58; --accent-ink:#d73933; --accent-text:#c3342f;
+  --accent:#f2413a; --accent-rgb:242,65,58; --accent-ink:#d73933; --accent-text:#c3342f; --focus-ring:var(--accent-text);
   --accent-dim:rgba(var(--accent-rgb),.13);
   --rest:#2c9089; --rest-rgb:44,144,137; --rest-ink:#1c6f69; --rest-fill:#1c6f69;
   /* 休息态下主按钮/呼吸环的颜色走这三枚"当前阶段"令牌，空闲与专注时指回身份色 */
@@ -222,6 +222,15 @@ body[data-motion="paused"] .tabbar .live.on{animation-play-state:paused}
             gap:10px;align-items:start;align-content:start}
   #taskList > *{min-width:0}
 }
+@media (min-width:900px){
+  #p-timer.on .stage{display:grid;grid-template-columns:minmax(320px,1fr) minmax(240px,320px);
+    grid-template-rows:auto auto 1fr;align-items:center;gap:20px 48px;padding:18px 36px 28px}
+  #p-timer.on .dial{grid-column:1;grid-row:1/4;--dial-w:min(480px,42vw,62cqh)}
+  #p-timer.on .timer-slot,#p-timer.on .controls,#p-timer.on .tip{grid-column:2;width:100%}
+  #p-timer.on .timer-slot{grid-row:1}
+  #p-timer.on .controls{grid-row:2;justify-content:space-between}
+  #p-timer.on .tip{grid-row:3;align-self:start}
+}
 
 /* ---------- 顶栏 ---------- */
 .topbar{display:flex;align-items:center;justify-content:space-between;padding:15px 20px 6px;flex:0 0 auto}
@@ -231,7 +240,7 @@ body[data-motion="paused"] .tabbar .live.on{animation-play-state:paused}
   padding:4px 6px;margin:-4px -6px}
 .topbar .date:hover{color:var(--text)}
 /* 和其他控件同款键盘焦点环；默认 UA 描边是系统色，压在玻璃上很跳。 */
-.topbar .date:focus-visible{outline:none;border-radius:8px;box-shadow:0 0 0 3px rgba(var(--accent-rgb),.38)}
+.topbar .date:focus-visible{outline:none;border-radius:8px;box-shadow:0 0 0 3px var(--focus-ring)}
 .topbar .today{display:flex;align-items:center;gap:6px;font-size:13px;color:var(--sub);white-space:nowrap}
 .topbar .today b{color:var(--text);font-weight:600;font-variant-numeric:tabular-nums}
 /* 今日目标小环：把"今天离目标还有多远"放到抬头，不用进统计页。 */
@@ -246,7 +255,7 @@ body[data-motion="paused"] .tabbar .live.on{animation-play-state:paused}
 .goal-mini .goal-num{font-variant-numeric:tabular-nums}
 .goal-mini.done .gb{stroke:var(--rest)}
 .goal-mini.done{color:var(--rest-ink)}
-.goal-mini .goal-lab{font-size:11.5px;opacity:.85}
+.goal-mini .goal-lab{font-size:11.5px}
 .pomo-chip{display:inline-flex;align-items:center;gap:3px;font-variant-numeric:tabular-nums;color:var(--sub)}
 .pomo-chip b{font-weight:600}
 @media (max-width:430px){.goal-mini .goal-lab{display:none}.goal-mini{gap:4px}.goal-mini svg{width:19px;height:19px}}
@@ -548,9 +557,9 @@ input[type=range]{width:112px;accent-color:var(--accent)}
 .btn:focus-visible,.mini:focus-visible,.pill:focus-visible,.chips button:focus-visible,
 .tabbar button:focus-visible,.seg button:focus-visible,.switch:focus-visible,.presets button:focus-visible,
 .task:focus-visible,.swatch:focus-visible,.in:focus-visible,.text-in:focus-visible{outline:none;
-  box-shadow:0 0 0 3px rgba(var(--accent-rgb),.38),inset 0 1px 0 var(--edge)}
+  box-shadow:0 0 0 3px var(--focus-ring),inset 0 1px 0 var(--edge)}
 /* 危险按钮的焦点环必须固定在红系：绿主题下"红按钮套一圈绿光"既像出错又弱化危险语义。 */
-.btn.danger:focus-visible{box-shadow:0 0 0 3px rgba(var(--danger-rgb),.32),inset 0 1px 0 var(--edge)}
+.btn.danger:focus-visible{box-shadow:0 0 0 3px var(--danger-ink),inset 0 1px 0 var(--edge)}
 .text-in{flex:1;padding:10px 15px;border:1px solid var(--hair);border-radius:999px;background:var(--field);color:var(--text);font:inherit;font-size:14px;min-width:0;
   box-shadow:inset 0 1px 2px rgba(18,22,32,.06);transition:border-color .18s,box-shadow .2s var(--ease)}
 .text-in::placeholder{color:var(--sub);opacity:.85}
@@ -706,7 +715,9 @@ input[type=range]{width:112px;accent-color:var(--accent)}
 .badge .ic{font-size:22px}
 .badge .nm{font-size:12px;margin-top:4px;color:var(--text)}
 .badge .ds{font-size:11.5px;color:var(--sub);margin-top:1px}
-.badge.lock{opacity:.34;filter:grayscale(1)}
+.badge.lock{filter:grayscale(1)}
+.badge.lock .ic{opacity:.55}
+.badge.lock .nm,.badge.lock .ds{color:var(--sub)}
 
 /* ---------- 底栏 ---------- */
 .tabbar{
@@ -979,6 +990,14 @@ body[data-zen="1"] .zen-exit{display:inline-flex}
   .tip{display:none}
   .dial{--fit-floor:190px}
 }
+@container (max-height:430px){
+  #p-timer.on .stage{gap:8px;padding-top:0}
+  .dial{--fit-floor:150px}
+  .controls{gap:14px}
+  .big{width:68px;height:68px;font-size:14px}
+  .presets button{padding:4px 8px}
+  .presets .custom input{padding:4px 6px}
+}
 
 /* ---------- 待办页 ---------- */
 .todo-toolbar{display:flex;align-items:flex-end;gap:7px;margin-bottom:9px}
@@ -1217,7 +1236,7 @@ input[type=range]{height:20px}
 .icon-btn:focus-visible,.chip:focus-visible,.mode-badge:focus-visible,.toolbtn:focus-visible,.goal-mini:focus-visible,
 .name-btn:focus-visible,.bgtile:focus-visible,.menu-row:focus-visible,.pick-item:focus-visible,.rec-list .rx:focus-visible,
 .end-five:focus-visible,.todo-meta .tm-clear:focus-visible,.searchbar .sx:focus-visible{
-  outline:none;box-shadow:0 0 0 3px rgba(var(--accent-rgb),.38),inset 0 1px 0 var(--edge)}
+  outline:none;box-shadow:0 0 0 3px var(--focus-ring),inset 0 1px 0 var(--edge)}
 
 /* ---------- 降级与无障碍 ---------- */
 @supports not ((backdrop-filter:blur(2px)) or (-webkit-backdrop-filter:blur(2px))){
@@ -1563,7 +1582,7 @@ input[type=range]{height:20px}
 </div>
 
 <!-- 学霸模式遮罩 -->
-<div class="blocked" id="blocked" role="alert" aria-live="assertive">
+<div class="blocked" id="blocked" role="status" aria-live="off" aria-label="学霸模式专注进行中">
   <div class="big2">专注进行中</div>
   <div class="sm" id="blockedSub">回到这个窗口才能继续计时</div>
   <div class="sm bigtime" id="blockedTime"></div>
@@ -3393,6 +3412,7 @@ function showEnd(kind, mins, next, awayMin, splitText){
   five.hidden = kind!=="focus";
   five.onclick = ()=>{ m.classList.remove("on"); start("focus", 5*60); toast("再专注 5 分钟"); };
   m.classList.add("on");
+  setTimeout(()=>$("endNext").focus(),50);
   $("endNext").onclick=()=>{ m.classList.remove("on"); start(next); };
   $("endStop").onclick=()=>{ m.classList.remove("on"); stopAll(); };
 }
@@ -3407,13 +3427,18 @@ let toastTimer=null;
    textContent 只写正文，按钮用 appendChild——重设 textContent 会连上一颗一起清掉。 */
 function toast(msg,ms,act){
   const t=$("toast"); t.textContent=msg;
-  if(act && act.label && typeof act.fn==="function"){
+  const hasAction=!!(act&&act.label&&typeof act.fn==="function");
+  t.style.pointerEvents=hasAction?"auto":"none";
+  t.inert=!hasAction;
+  if(hasAction){
     const b=document.createElement("button"); b.type="button"; b.className="ta"; b.textContent=act.label;
-    b.onclick=()=>{ clearTimeout(toastTimer); t.classList.remove("on"); try{ act.fn(); }catch(e){} };
+    b.onclick=()=>{ clearTimeout(toastTimer); t.classList.remove("on"); t.style.pointerEvents="none"; t.inert=true; try{ act.fn(); }catch(e){} };
     t.appendChild(b);
   }
   t.classList.add("on");
-  clearTimeout(toastTimer); toastTimer=setTimeout(()=>t.classList.remove("on"),ms||2200);
+  clearTimeout(toastTimer); toastTimer=setTimeout(()=>{
+    t.classList.remove("on"); t.style.pointerEvents="none"; t.inert=true;
+  },ms||2200);
 }
 
 /* ---------------- 番茄钟页渲染 ----------------
@@ -3671,7 +3696,7 @@ function renderTodo(){
     const c=S.collections.find(x=>x.id===t.cid);
     const est = Math.max(1, t.est||1), got = Math.min(est, t.donePomo||0);
     const pct = Math.min(100, Math.round(got/est*100));
-    return `<div class="task ${t.id===S.activeTaskId?"sel":""} ${t.done?"done":""}" data-id="${esc(t.id)}" tabindex="0" role="button" aria-pressed="${t.id===S.activeTaskId}" title="点击挂到当前番茄钟">
+    return `<div class="task ${t.id===S.activeTaskId?"sel":""} ${t.done?"done":""}" data-id="${esc(t.id)}" tabindex="0" role="group" aria-label="任务 ${esc(t.title)}；按回车设为当前任务" title="点击挂到当前番茄钟">
       <button type="button" class="chk" role="checkbox" aria-checked="${!!t.done}" aria-label="完成 ${esc(t.title)}">${t.done?"✓":""}</button>
       <div class="body">
         <div class="t" data-act="rename" title="${esc(t.title)}（双击重命名）">${esc(t.title)}</div>
@@ -3811,6 +3836,7 @@ function openTaskMenu(id){
     }
   });
   mask.classList.add("on");
+  setTimeout(()=>{const first=$("taskMenuList").querySelector("button");if(first)first.focus();},50);
 }
 /* 事件委托：3000 条任务也只有这一组监听器（旧实现每行挂 3 个闭包）。 */
 $("taskList").addEventListener("click", async e=>{
@@ -4243,8 +4269,11 @@ function renderStats(){
   for(let i=0;i<12*7+7;i++){ const d=new Date(start); d.setDate(start.getDate()+i); const k=dayKey(d); if(k>todayK) break;
     const v=st.dayMin.get(k)||0;
     const lv=v===0?0:v<30?"l1":v<60?"l2":v<120?"l3":"l4";
-    cells.push(`<i class="${lv}" title="${k}：${Math.round(v)} 分钟"></i>`); }
+    cells.push(`<i class="${lv}" title="${k}：${Math.round(v)} 分钟" aria-hidden="true"></i>`); }
   const heatEmpty = st.min<=0;
+  const activeDays=cells.filter(cell=>/class="l[1-4]"/.test(cell)).length;
+  $("heat").setAttribute("role","img");
+  $("heat").setAttribute("aria-label",`近 12 周专注热力图，共 ${activeDays} 天有专注记录`);
   $("heat").classList.toggle("is-empty", heatEmpty);
   $("heatLegend").classList.toggle("is-empty", heatEmpty);
   $("hourAxis").classList.toggle("is-empty", hourSum<=0);
@@ -4365,6 +4394,7 @@ function requestFs(){
 function exitFs(){ if(document.fullscreenElement && document.exitFullscreen) document.exitFullscreen().catch(()=>{}); }
 function playBlocked(on){
   const want = !!on && S.settings.mode==="xueba" && T.status==="run";
+  if(want&&!_pd.blockedOn) $("srStatus").textContent="学霸模式已开启，请回到这个窗口继续计时";
   $("blocked").classList.toggle("on", want);
   _pd.blockedOn = want;                  // paint() 每帧读这个标志，不再去查 classList
   if(want){ const bt = fmt(remainSec()); $("blockedTime").textContent = bt; _pd.blocked = bt; }
@@ -4582,6 +4612,7 @@ function openReason(){
     $("reasonCustom").value="";
   });
   $("maskReason").classList.add("on");
+  setTimeout(()=>$("reasonCustom").focus(),50);
 }
 $("reasonCancel").onclick=()=>$("maskReason").classList.remove("on");
 $("reasonOk").onclick=()=>{
@@ -4999,7 +5030,7 @@ function setZen(on){
   const want=!!on;
   document.body.dataset.zen = want?"1":"0";
   const b=$("btnZen"); if(b) b.setAttribute("aria-pressed", want?"true":"false");
-  if(want) setOpts(false);
+  if(want){ setOpts(false); go("timer"); }
 }
 function toggleZen(){ setZen(document.body.dataset.zen!=="1"); }
 $("btnZen").onclick=()=>toggleZen();
@@ -5333,6 +5364,7 @@ $("addCollBtn").onclick=addColl;
 $("newColl").onkeydown=e=>{ if(e.key==="Enter") addColl(); };
 
 document.addEventListener("keydown",e=>{
+  if(e.isComposing) return;
   const openMask = document.querySelector(".mask.on");
   if(openMask){                                            // 弹窗开着：Esc 关，Tab 圈在弹窗里，其余快捷键一律不劫持
     if(e.key==="Escape"){
@@ -5362,6 +5394,8 @@ document.addEventListener("keydown",e=>{
      e/s/m 这类字母快捷键仍照常生效，和原生 button 的语义一致。 */
   const onComposite = t && typeof t.closest==="function" && t.closest('[role="button"]');
   if(onComposite && (e.key===" " || e.key==="Enter")) return;
+  const timerPage=$("p-timer").classList.contains("on");
+  if(!timerPage&&e.key!=="?"&&!/^[1-5]$/.test(e.key)) return;
   if(e.key===" "){ e.preventDefault(); $("btnMain").click(); }
   else if(e.key==="Enter"){ e.preventDefault(); $("btnMain").click(); }
   else if(e.key==="e"||e.key==="E"){ tryEnd(); }

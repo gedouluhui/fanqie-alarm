@@ -19,6 +19,7 @@ import websocket
 
 ROOT = Path(__file__).resolve().parents[1]
 EXE = ROOT / "native" / "FqGlass.exe"
+AXE_SOURCE = ROOT.joinpath("node_modules", "axe-core", "axe.min.js").read_text(encoding="utf-8")
 PAGE_A = ROOT.joinpath("index.html").resolve().as_uri() + "?storage-e2e=a"
 PAGE_B = ROOT.joinpath("index.html").resolve().as_uri() + "?storage-e2e=b"
 
@@ -71,6 +72,23 @@ class PageSession:
             if result.get("exceptionDetails"):
                 raise RuntimeError(str(result["exceptionDetails"]))
             return result.get("result", {}).get("value")
+
+    def emulate(self, width, height):
+        self.next_id += 1
+        mine = self.next_id
+        self.ws.send(json.dumps({
+            "id": mine,
+            "method": "Emulation.setDeviceMetricsOverride",
+            "params": {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": False}
+        }))
+        while True:
+            message = json.loads(self.ws.recv())
+            if message.get("method") == "Runtime.exceptionThrown":
+                self.exceptions.append(message.get("params"))
+            elif message.get("id") == mine:
+                if "error" in message:
+                    raise RuntimeError(str(message["error"]))
+                return
 
     def wait(self, expression, predicate=lambda value: bool(value), timeout=10):
         deadline = time.time() + timeout
@@ -169,6 +187,11 @@ def require(condition, message):
         raise AssertionError(message)
 
 
+def axe_scan(session):
+    session.ev(AXE_SOURCE)
+    return session.ev("""axe.run(document,{runOnly:{type:'tag',values:['wcag2a','wcag2aa','wcag22aa']}}).then(result=>result.violations.map(v=>({id:v.id,impact:v.impact,nodes:v.nodes.map(n=>({target:n.target,summary:n.failureSummary}))})))""")
+
+
 def main():
     if not EXE.exists():
         print("E2E BLOCKED: missing", EXE)
@@ -248,6 +271,35 @@ def main():
         require(rejected is False, "failed replace reported success")
         require(a.ev("S.tasks.length") == before, "failed replace changed memory")
         print("PASS rollback: rejected destructive commit leaves memory unchanged")
+
+        a.ev("go('timer')")
+        a.emulate(320, 520)
+        time.sleep(0.2)
+        compact = a.ev("""(()=>{const b=document.getElementById('btnMain').getBoundingClientRect();const m=document.getElementById('main').getBoundingClientRect();return {top:b.top,bottom:b.bottom,mainTop:m.top,mainBottom:m.bottom}})()""")
+        require(compact["top"] >= compact["mainTop"] and compact["bottom"] <= compact["mainBottom"] + 1,
+                "primary timer action is clipped at 320x520: %r" % compact)
+        print("PASS responsive: primary timer action fits 320x520")
+        a.emulate(900, 760)
+        time.sleep(0.2)
+        require(a.ev("getComputedStyle(document.querySelector('#p-timer.on .stage')).display==='grid'") is True,
+                "wide timer layout did not switch to grid")
+        print("PASS responsive: wide timer layout uses the available width")
+        a.emulate(520, 980)
+
+        serious = []
+        for page in ("timer", "todo", "stat", "me"):
+            a.ev("go('%s')" % page)
+            time.sleep(0.4)
+            violations = axe_scan(a)
+            serious.extend(v for v in violations if v.get("impact") in ("critical", "serious"))
+            print("AXE %s: %d violations" % (page, len(violations)))
+        a.ev("commitChange(draft=>{draft.settings.dark=true;draft.settings.bg='dusk';}).then(()=>{applyTheme();go('timer')})")
+        time.sleep(0.4)
+        dark_violations = axe_scan(a)
+        serious.extend(v for v in dark_violations if v.get("impact") in ("critical", "serious"))
+        print("AXE dark-dusk timer: %d violations" % len(dark_violations))
+        require(not serious, "serious accessibility violations: " + json.dumps(serious, ensure_ascii=False))
+        print("PASS accessibility: no critical or serious axe violations")
 
         print("STORAGE-E2E ALL-OK")
         return 0
