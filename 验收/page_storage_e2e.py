@@ -207,6 +207,10 @@ def main():
         resources = a.ev("performance.getEntriesByType('resource').map(entry=>entry.name)")
         require(not any(name.startswith(("http://", "https://")) for name in resources), "remote resource loaded: %r" % resources)
         print("PASS offline: no remote resources loaded")
+        a.ev("location.href='https://example.com/'")
+        time.sleep(0.5)
+        require(a.ev("location.protocol==='file:'") is True, "host allowed remote navigation")
+        print("PASS host boundary: remote navigation blocked")
 
         require(a.ev("commitChange(draft=>{draft.tasks.push({id:'task-a',title:'A',cid:'c1',est:1,createdAt:Date.now()})})") is True,
                 "A task commit failed")

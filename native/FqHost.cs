@@ -10,6 +10,9 @@ using System.Windows.Forms;
 using Microsoft.Web.WebView2.Core;
 using Microsoft.Web.WebView2.WinForms;
 
+[assembly: System.Reflection.AssemblyTitle("Fanqie Alarm")]
+[assembly: System.Reflection.AssemblyVersion("2.0.0.0")]
+
 // 番茄闹钟 · 真 DWM 背景材质宿主（可选启动方式；Edge 版启动器不受影响，两者数据互不相通，
 // 靠应用内『导出/导入备份』搬运）。
 //
@@ -109,6 +112,10 @@ static class FqHost
     // 参数解析独立成方法，才能在没有窗口的测试里直接调用（Main 一跑就要建窗）。
     static void ParseArgs(string[] args)
     {
+#if SHIP
+        statusPath = null;
+        if (args.Length > 0) argWarn = "release build ignores debug arguments\n";
+#else
         for (int i = 0; i < args.Length; i++)
         {
             string a = args[i];
@@ -143,6 +150,24 @@ static class FqHost
                 i += 4;
             }
         }
+#endif
+    }
+
+    static string HostLogPath()
+    {
+        return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                            "FanqieAlarm", "host.log");
+    }
+
+    static void WriteHostLog(string message)
+    {
+        try
+        {
+            string path = HostLogPath();
+            Directory.CreateDirectory(Path.GetDirectoryName(path));
+            File.AppendAllText(path, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff") + " " + message + "\r\n");
+        }
+        catch (Exception) { }
     }
 
     [STAThread]
@@ -154,6 +179,8 @@ static class FqHost
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
         ParseArgs(args);
+        Application.ThreadException += (sender, error) => WriteHostLog("UI exception: " + error.Exception);
+        AppDomain.CurrentDomain.UnhandledException += (sender, error) => WriteHostLog("Unhandled exception: " + error.ExceptionObject);
         if (!multi)
         {
             // csc v4.0.30319 只到 C# 5：`out bool fresh` 这种内联声明编不过，得先声明再 out。
@@ -329,14 +356,39 @@ static class FqHost
                 st.AreDefaultContextMenusEnabled = false;
                 st.AreDevToolsEnabled = cdp > 0;   // 日常启动仍然关着，只有量具带 --cdp 时才开
                 st.IsStatusBarEnabled = false;
+                var appUri = new Uri(url);
+                wv.CoreWebView2.NavigationStarting += (s2, e2) =>
+                {
+                    try
+                    {
+                        var target = new Uri(e2.Uri);
+                        if (target.Scheme != appUri.Scheme || target.Host != appUri.Host ||
+                            target.AbsolutePath != appUri.AbsolutePath)
+                        {
+                            e2.Cancel = true;
+                            WriteHostLog("Blocked navigation: " + e2.Uri);
+                        }
+                    }
+                    catch (Exception)
+                    {
+                        e2.Cancel = true;
+                        WriteHostLog("Blocked malformed navigation");
+                    }
+                };
+                wv.CoreWebView2.PermissionRequested += (s2, e2) =>
+                {
+                    e2.State = CoreWebView2PermissionState.Deny;
+                    WriteHostLog("Denied permission: " + e2.PermissionKind);
+                };
                 wv.CoreWebView2.NewWindowRequested += (s2, e2) => { e2.Handled = true; };
                 // 页面主题（浅色/深色）只有运行时才知道：它 postMessage 过来，这里换标题栏配色。
                 wv.CoreWebView2.WebMessageReceived += (s3, e3) =>
                 {
                     try
                     {
+                        if (e3.Source != wv.CoreWebView2.Source) return;
                         string m = e3.WebMessageAsJson;
-                        if (string.IsNullOrEmpty(m)) return;
+                        if (string.IsNullOrEmpty(m) || m.Length > 4096) return;
                         bool dark;
                         if (TryReadThemeDark(m, out dark))
                         {
@@ -346,7 +398,6 @@ static class FqHost
                     }
                     catch (Exception) { }
                 };
-                wv.CoreWebView2.Navigate(url);
                 /* 页面加载成功与否以前无人过问：导航失败就是一块白窗，用户不知道发生了什么。
                    这里至少写进日志，并在失败时给一句能读的话。 */
                 wv.CoreWebView2.NavigationCompleted += (s4, e4) =>
@@ -360,12 +411,14 @@ static class FqHost
                     {
                         log.Append("process=FAIL " + e5.ProcessFailedKind + "\n");
                         WriteStatus(log);
+                        WriteHostLog("Page process failed: " + e5.ProcessFailedKind);
                         MessageBox.Show("番茄闹钟的页面进程异常退出（" + e5.ProcessFailedKind +
                                         "）。\n\n请关闭窗口后重新打开；如果反复出现，重装 WebView2 运行时。",
                                         "番茄闹钟", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                     }
                     catch (Exception) { }
                 };
+                wv.CoreWebView2.Navigate(url);
                 log.Append("webview2=ok url=" + url + "\n");
             }
             catch (Exception ex)

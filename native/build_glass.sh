@@ -25,6 +25,7 @@ for f in Microsoft.Web.WebView2.Core.dll Microsoft.Web.WebView2.WinForms.dll Web
   if [ ! "$HERE/$f" -ef "$OUT_DIR/$f" ]; then cp -f "$HERE/$f" "$OUT_DIR/"; fi
 done
 "$CSC" -nologo -target:winexe "-out:$(w "$OUT_DIR/FqGlass.exe")" \
+  "-win32manifest:$(w "$HERE/app.manifest")" \
   "-r:$(w "$HERE/Microsoft.Web.WebView2.Core.dll")" \
   "-r:$(w "$HERE/Microsoft.Web.WebView2.WinForms.dll")" \
   -r:System.Windows.Forms.dll -r:System.Drawing.dll \

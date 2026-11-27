@@ -39,7 +39,7 @@ They are not committed.
 
 ```bash
 bash native/build_glass.sh <output-dir>   # dev shell, no icon (in-place rebuild fails: script copies onto itself)
-bash native/build_ship.sh                 # release exe with icon -> native/dist/番茄闹钟.exe
+bash native/build_ship.sh                 # complete portable folder -> native/dist/ (SHIP build ignores debug args)
 ```
 
 ## Verification
@@ -62,6 +62,8 @@ so it never plays a sound. Each suite prints its own PASS/FAIL and known-answer 
 `%LOCALAPPDATA%\FanqieAlarm\webview2` stores the authoritative `fanqie-alarm` IndexedDB database. Legacy `localStorage` is imported once and retained only as a rollback copy. Use JSON export to move data between machines.
 
 The “Data & recovery” card shows revision, runtime snapshots, corrupt raw data, deleted records, and the seven latest rollback backups. Import, wipe, and backup restore create a safety backup and commit under the timer lock.
+
+The native host uses a PerMonitorV2 manifest. Release builds disable debug switches such as `--url/--udf/--status/--cdp`, restrict navigation to the bundled page, and deny WebView2 permission requests. Host exceptions are logged locally at `%LOCALAPPDATA%\FanqieAlarm\host.log`.
 
 ## Known limits
 

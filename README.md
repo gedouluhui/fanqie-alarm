@@ -45,8 +45,8 @@ WebView2 宿主（C# WinForms）。数据只存在本机 `localStorage`，页面
 index.html                  全部界面与逻辑（单文件，无外链）
 native/FqHost.cs            WebView2 宿主（DWM 材质、单实例、失败提示）
 native/build_glass.sh       开发壳编译（无图标）
-native/build_ship.sh        交付件编译（带 app.ico）
-native/dist/                编译产物（不入库）
+native/build_ship.sh        交付编译（带图标、DPI 清单、SHIP 安全构建）
+native/dist/                完整便携包（exe、页面、DLL、许可证，不入库）
 验收/                       页面回归、计时真值表、探针与留底
 原生玻璃版-说明.md           玻璃材质那一轮的设计与实测记录
 LICENSE.txt                 许可声明
@@ -68,7 +68,7 @@ WebView2Loader.dll                    # 同上 -> runtimes/win-x64/native
 
 ```bash
 bash native/build_glass.sh <输出目录>   # 开发壳；就地重编会因 cp 同文件 + set -e 失败，必须给别的目录
-bash native/build_ship.sh              # 交付件 -> native/dist/番茄闹钟.exe（带图标）
+bash native/build_ship.sh              # 完整便携包 -> native/dist/（发布版忽略调试参数）
 ```
 
 ## 验收
@@ -110,6 +110,8 @@ node 验收/test_audio_guard.js --selftest
 权威数据保存在 WebView2 profile 的 IndexedDB 数据库 `fanqie-alarm`；旧 `localStorage` 主档只作为一次性迁移与回滚副本，不再写入。换机时使用应用内“导出”完整 JSON 备份。
 
 “我的 → 数据与恢复”可以查看 revision、运行快照、坏档原文、已删除记录和最近 7 份回滚备份。导入、清空和恢复备份都会先创建回滚副本，并在计时锁保护下原子提交。
+
+原生宿主使用 PerMonitorV2 DPI 清单，发布版关闭 `--url/--udf/--status/--cdp` 等调试入口，只允许导航到同目录页面，拒绝 WebView2 权限请求。宿主异常日志写入 `%LOCALAPPDATA%\FanqieAlarm\host.log`。
 
 ## 已知限制
 

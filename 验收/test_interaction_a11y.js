@@ -5,6 +5,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
+const crypto = require("node:crypto");
 
 const html = fs.readFileSync(path.join(__dirname, "..", "index.html"), "utf8");
 
@@ -51,6 +52,20 @@ function toastWorld() {
   vm.runInContext(cut("function toast(msg,ms,act)", "/* ---------------- 番茄钟页渲染"), context);
   return { context, toast, focus, hide: () => timer && timer() };
 }
+
+test("CSP hashes cover every inline script", () => {
+  const meta = html.match(/<meta http-equiv="Content-Security-Policy" content="([^"]+)"/);
+  assert.ok(meta, "CSP meta is missing");
+  const policy = meta[1];
+  const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(match => match[1]);
+  for (const script of scripts) {
+    const hash = crypto.createHash("sha256").update(script, "utf8").digest("base64");
+    assert.ok(policy.includes("sha256-" + hash), "inline script hash is missing");
+  }
+  assert.ok(policy.includes("connect-src 'none'"));
+  assert.ok(policy.includes("object-src 'none'"));
+  assert.ok(policy.includes("frame-src 'none'"));
+});
 
 test("toast action is clickable and hidden toast is removed from focus order", () => {
   const w = toastWorld();
