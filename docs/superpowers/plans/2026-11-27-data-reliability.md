@@ -1,6 +1,6 @@
 # 数据可靠性 Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [x]`) syntax for tracking.
 
 **Goal:** 用 IndexedDB 事务替换 localStorage 整档写入，消除多窗口覆盖、假成功和计时恢复不变量。
 
@@ -33,7 +33,7 @@
 **Interfaces:**
 - Produces: `openTestDB()` 返回带 `indexedDB`、`BroadcastChannel`、`locks` 的隔离测试环境；`closeTestDB()` 删除测试数据库。
 
-- [ ] **Step 1: 添加开发依赖与测试脚本**
+- [x] **Step 1: 添加开发依赖与测试脚本**
 
 创建 `package.json`：
 
@@ -52,11 +52,11 @@
 }
 ```
 
-- [ ] **Step 2: 安装并锁定依赖**
+- [x] **Step 2: 安装并锁定依赖**
 
 运行 `npm install`。确认生成 `package-lock.json`，运行时不引用该依赖。
 
-- [ ] **Step 3: 写第一个失败测试**
+- [x] **Step 3: 写第一个失败测试**
 
 在 `验收/test_indexeddb_store.js` 中：
 
@@ -101,11 +101,11 @@ test("FanqieDB opens the version 1 records store", async () => {
 
 测试只能读取页面源码并提取 `class FanqieDB`，不得复制产品实现。
 
-- [ ] **Step 4: 运行测试确认失败**
+- [x] **Step 4: 运行测试确认失败**
 
 运行 `npm test`。预期因 `FanqieDB` 尚不存在而失败。
 
-- [ ] **Step 5: 提交检查点**
+- [x] **Step 5: 提交检查点**
 
 确认只有测试基座与锁文件变更，创建提交 `test: add indexeddb reliability harness`。
 
@@ -126,7 +126,7 @@ test("FanqieDB opens the version 1 records store", async () => {
   - `commit(recipe, options?): Promise<{ok, revision, archive?, error?}>`
   - `replaceArchive(archive, options?): Promise<{ok, revision, archive?, error?}>`
 
-- [ ] **Step 1: 写 revision 与回滚失败测试**
+- [x] **Step 1: 写 revision 与回滚失败测试**
 
 ```js
 test("commit increments revision and persists atomically", async () => {
@@ -148,11 +148,11 @@ test("failed recipe leaves persisted state unchanged", async () => {
 });
 ```
 
-- [ ] **Step 2: 运行测试确认失败**
+- [x] **Step 2: 运行测试确认失败**
 
 运行 `npm test`。预期 `commit` 不存在。
 
-- [ ] **Step 3: 实现 schema 与事务**
+- [x] **Step 3: 实现 schema 与事务**
 
 在 `index.html` 加入：
 
@@ -248,11 +248,11 @@ class FanqieDB {
 
 `writeTransaction` 必须等待 `tx.oncomplete` 后才广播和返回成功；`tx.onerror/onabort` 必须拒绝。`applySessionOptions` 在 Task 3 实现，Task 2 先接受空 options。
 
-- [ ] **Step 4: 运行测试确认通过**
+- [x] **Step 4: 运行测试确认通过**
 
 运行 `npm test`。
 
-- [ ] **Step 5: 提交检查点**
+- [x] **Step 5: 提交检查点**
 
 创建提交 `feat: add revisioned indexeddb transaction store`。
 
@@ -269,7 +269,7 @@ class FanqieDB {
 - `replaceArchive(archive, {backupCurrent})`
 - `exportAll(): Promise<{archive, sessions, receipts, runtime}>`
 
-- [ ] **Step 1: 写已复现缺陷测试**
+- [x] **Step 1: 写已复现缺陷测试**
 
 ```js
 test("rest abort does not affect focus success rate", async () => {
@@ -312,11 +312,11 @@ test("undo deletion recomputes task totals from events", async () => {
 });
 ```
 
-- [ ] **Step 2: 运行测试确认失败**
+- [x] **Step 2: 运行测试确认失败**
 
 运行 `npm test`。
 
-- [ ] **Step 3: 实现事件写入与重算**
+- [x] **Step 3: 实现事件写入与重算**
 
 `applySessionOptions` 在同一事务内：
 
@@ -330,11 +330,11 @@ test("undo deletion recomputes task totals from events", async () => {
 
 会话事件使用 `cleanSession` 校验；同一 ID 的归属冲突必须使事务失败。
 
-- [ ] **Step 4: 运行测试确认通过**
+- [x] **Step 4: 运行测试确认通过**
 
 运行 `npm test`。
 
-- [ ] **Step 5: 提交检查点**
+- [x] **Step 5: 提交检查点**
 
 创建提交 `fix: derive timer statistics from transactional session events`。
 
@@ -353,7 +353,7 @@ test("undo deletion recomputes task totals from events", async () => {
 - `deleteRuntime(): Promise<{ok, error?}>`
 - `createBackup(reason): Promise<{ok, key?, error?}>`
 
-- [ ] **Step 1: 写迁移失败测试**
+- [x] **Step 1: 写迁移失败测试**
 
 ```js
 test("migration preserves corrupt raw bytes and blocks empty overwrite", async () => {
@@ -375,11 +375,11 @@ test("valid legacy archive migrates once without duplicate sessions", async () =
 });
 ```
 
-- [ ] **Step 2: 运行测试确认失败**
+- [x] **Step 2: 运行测试确认失败**
 
 运行 `npm test`。
 
-- [ ] **Step 3: 实现迁移与快照**
+- [x] **Step 3: 实现迁移与快照**
 
 - `migrateLegacy` 使用注入的 `normalize` 净化旧档。
 - 坏档写入 `meta:corrupt`，不创建默认 `state`。
@@ -387,11 +387,11 @@ test("valid legacy archive migrates once without duplicate sessions", async () =
 - `putRuntime` 使用独立 `readwrite` 事务；删除运行快照同样必须成功后才清除页面运行态。
 - 自动备份写入 `backup:<timestamp>:<source>`，保留最近 7 份。
 
-- [ ] **Step 4: 运行测试确认通过**
+- [x] **Step 4: 运行测试确认通过**
 
 运行 `npm test`。
 
-- [ ] **Step 5: 提交检查点**
+- [x] **Step 5: 提交检查点**
 
 创建提交 `feat: migrate legacy data and persist runtime snapshots safely`。
 
@@ -409,7 +409,7 @@ test("valid legacy archive migrates once without duplicate sessions", async () =
 - `timerLockHeld(): Promise<boolean>`
 - `subscribe(listener): () => void`
 
-- [ ] **Step 1: 写计时锁测试**
+- [x] **Step 1: 写计时锁测试**
 
 ```js
 test("only one window can acquire the active timer lock", async () => {
@@ -431,11 +431,11 @@ test("state commit broadcasts the new revision", async () => {
 });
 ```
 
-- [ ] **Step 2: 运行测试确认失败**
+- [x] **Step 2: 运行测试确认失败**
 
 运行 `npm test`。
 
-- [ ] **Step 3: 实现 Web Lock 与广播**
+- [x] **Step 3: 实现 Web Lock 与广播**
 
 ```js
 async acquireTimerLock(sourceWindowId) {
@@ -454,11 +454,11 @@ async acquireTimerLock(sourceWindowId) {
 
 `releaseTimerLock` 调用保存的 resolver。`subscribe` 监听 BroadcastChannel 并返回清理函数。广播只在事务 `oncomplete` 后发送。
 
-- [ ] **Step 4: 运行测试确认通过**
+- [x] **Step 4: 运行测试确认通过**
 
 运行 `npm test`。
 
-- [ ] **Step 5: 提交检查点**
+- [x] **Step 5: 提交检查点**
 
 创建提交 `feat: coordinate active timer and window updates`。
 
@@ -477,7 +477,7 @@ async acquireTimerLock(sourceWindowId) {
 - `await replaceAll(archive)`：原子替换并更新 `S`。
 - `await saveRuntimeSnapshot()`：保存当前运行态。
 
-- [ ] **Step 1: 写页面级假成功回归测试**
+- [x] **Step 1: 写页面级假成功回归测试**
 
 扩展现有存储事务世界，使其注入 `FanqieDB`：
 
@@ -493,11 +493,11 @@ test("wipe rejection keeps old memory and disk and does not claim success", asyn
 });
 ```
 
-- [ ] **Step 2: 运行测试确认失败**
+- [x] **Step 2: 运行测试确认失败**
 
 运行 `node 验收/test_storage_transactions.js`。
 
-- [ ] **Step 3: 实现统一提交包装**
+- [x] **Step 3: 实现统一提交包装**
 
 在页面启动顺序中：
 
@@ -533,7 +533,7 @@ toast("每日目标已改为 " + n);
 
 必须覆盖：任务增删改、待办集、设置、主题、导入、清空、记录删除、目标达成和计时结算。
 
-- [ ] **Step 4: 改造计时启动与结算**
+- [x] **Step 4: 改造计时启动与结算**
 
 - `start()` 在写入运行快照和取得计时锁后才进入 `run`。
 - `complete()` 使用 `completing` 标志防止并发重复结算。
@@ -541,11 +541,11 @@ toast("每日目标已改为 " + n);
 - `stopAll()` 只有运行快照删除成功后才清空内存运行态。
 - 任何未结算段在接管前调用 `preserveSession()`，不再有 60 秒丢弃门槛。
 
-- [ ] **Step 5: 运行全部现有测试**
+- [x] **Step 5: 运行全部现有测试**
 
 运行 `npm run test:all`。更新切片锚点，但不复制产品逻辑。
 
-- [ ] **Step 6: 提交检查点**
+- [x] **Step 6: 提交检查点**
 
 创建提交 `refactor: route all mutations through atomic commits`。
 
@@ -563,7 +563,7 @@ toast("每日目标已改为 " + n);
 - `restoreDeletedSession(id)` 通过事务恢复事件。
 - `applyExternalState()` 广播后刷新本地缓存。
 
-- [ ] **Step 1: 写恢复中心测试**
+- [x] **Step 1: 写恢复中心测试**
 
 ```js
 test("recovery center exposes corrupt raw without overwriting current state", async () => {
@@ -574,11 +574,11 @@ test("recovery center exposes corrupt raw without overwriting current state", as
 });
 ```
 
-- [ ] **Step 2: 运行测试确认失败**
+- [x] **Step 2: 运行测试确认失败**
 
 运行 `node 验收/test_recovery_ui.js`。
 
-- [ ] **Step 3: 实现恢复中心**
+- [x] **Step 3: 实现恢复中心**
 
 在“我的 → 数据”下增加恢复卡片，显示：
 
@@ -590,18 +590,18 @@ test("recovery center exposes corrupt raw without overwriting current state", as
 - 运行快照状态；
 - 自动备份与手动备份。
 
-- [ ] **Step 4: 修正任务显示与恢复规则**
+- [x] **Step 4: 修正任务显示与恢复规则**
 
 - 盘面显示 `T.task`，下一段选择显示 `S.activeTaskId`。
 - 运行快照保留加时后的 `total`，不夹到默认 240 分钟。
 - 完成交接事件重算轮次。
 - 删除待办集后重置无效筛选条件。
 
-- [ ] **Step 5: 运行测试确认通过**
+- [x] **Step 5: 运行测试确认通过**
 
 运行 `node 验收/test_recovery_ui.js && npm test`。
 
-- [ ] **Step 6: 提交检查点**
+- [x] **Step 6: 提交检查点**
 
 创建提交 `feat: add recovery center and honest restore states`。
 
@@ -618,7 +618,7 @@ test("recovery center exposes corrupt raw without overwriting current state", as
 **Interfaces:**
 - E2E 使用临时 WebView2 profile，通过 CDP 打开两个页面并执行事务与计时锁测试。
 
-- [ ] **Step 1: 写双窗口 E2E**
+- [x] **Step 1: 写双窗口 E2E**
 
 `验收/page_storage_e2e.py` 必须覆盖：
 
@@ -631,15 +631,15 @@ test("recovery center exposes corrupt raw without overwriting current state", as
 7. 休息中断不改变专注成功率。
 8. 坏档迁移后原文可导出。
 
-- [ ] **Step 2: 运行 E2E 确认当前失败**
+- [x] **Step 2: 运行 E2E 确认当前失败**
 
 运行 `PYTHONIOENCODING=utf-8 python 验收/page_storage_e2e.py`。记录失败步骤。
 
-- [ ] **Step 3: 修复实现直到 E2E 通过**
+- [x] **Step 3: 修复实现直到 E2E 通过**
 
 不得通过跳过断言、放宽阈值或屏蔽错误使测试变绿。
 
-- [ ] **Step 4: 更新 CI**
+- [x] **Step 4: 更新 CI**
 
 CI 增加：
 
@@ -653,7 +653,7 @@ CI 增加：
 
 保留现有 Ubuntu 逻辑门禁；Windows WebView2 E2E 在本地和后续 Windows CI 子项目执行。
 
-- [ ] **Step 5: 更新文档**
+- [x] **Step 5: 更新文档**
 
 README 增加：
 
@@ -663,7 +663,7 @@ README 增加：
 - 新增测试命令；
 - 多窗口计时规则。
 
-- [ ] **Step 6: 提交检查点**
+- [x] **Step 6: 提交检查点**
 
 创建提交 `test: verify real multi-window storage and recovery`。
 
@@ -677,7 +677,7 @@ README 增加：
 - Modify: `README.md`
 - Modify: `README.en.md`
 
-- [ ] **Step 1: 运行完整门禁**
+- [x] **Step 1: 运行完整门禁**
 
 ```bash
 npm run test:all
@@ -685,18 +685,18 @@ PYTHONIOENCODING=utf-8 python 验收/page_storage_e2e.py
 git diff --check
 ```
 
-- [ ] **Step 2: 检查单文件离线约束**
+- [x] **Step 2: 检查单文件离线约束**
 
 确认 `index.html` 不含新增远程 `src/href`、`fetch`、`XHR`、`WebSocket` 或运行时 npm 引用。
 
-- [ ] **Step 3: 检查迁移回滚副本**
+- [x] **Step 3: 检查迁移回滚副本**
 
 确认旧 localStorage 主档和运行快照仍存在，且新版本不再写入旧主档。
 
-- [ ] **Step 4: 更新便携包**
+- [x] **Step 4: 更新便携包**
 
 仅在源码门禁与 WebView2 E2E 全部通过后，重新生成 `native/dist` 和桌面便携版；保留旧版本备份。
 
-- [ ] **Step 5: 最终提交**
+- [x] **Step 5: 最终提交**
 
 创建提交 `feat: complete data reliability upgrade`，记录测试结果和已知边界。

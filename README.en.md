@@ -77,6 +77,10 @@ The native host uses a PerMonitorV2 manifest. Release builds disable debug switc
 See `LICENSE.txt`: free to use and to copy the whole folder to family and friends; no rebranding as your own work,
 no commercial resale. Third-party components (Microsoft Edge WebView2) are covered in `THIRD_PARTY_NOTICES.txt`.
 
+## Delivery record
+
+See [DELIVERY-2026-11-27.md](docs/DELIVERY-2026-11-27.md) for the 2026-11-27 reliability, accessibility, and native-host delivery.
+
 ## Feedback
 
 Open an [issue](../../issues) with your Windows version, the steps, and which part broke

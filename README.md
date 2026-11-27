@@ -125,6 +125,10 @@ node 验收/test_audio_guard.js --selftest
 见 `LICENSE.txt`：可免费用、可整体拷贝给家人朋友；不许改名后冒充原作者发布，不许商业售卖。
 第三方组件（Microsoft Edge WebView2）见 `THIRD_PARTY_NOTICES.txt`。
 
+## 交付记录
+
+2026-11-27 的可靠性、无障碍与原生加固交付记录见 [DELIVERY-2026-11-27.md](docs/DELIVERY-2026-11-27.md)。
+
 ## 反馈
 
 用出问题或想要某个功能，直接开 [Issue](../../issues)；请带上 Windows 版本、复现步骤，
