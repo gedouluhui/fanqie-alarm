@@ -63,7 +63,7 @@ so it never plays a sound. Each suite prints its own PASS/FAIL and known-answer 
 
 The “Data & recovery” card shows revision, runtime snapshots, corrupt raw data, deleted records, and the seven latest rollback backups. Import, wipe, and backup restore create a safety backup and commit under the timer lock.
 
-The native host uses a PerMonitorV2 manifest. Release builds disable debug switches such as `--url/--udf/--status/--cdp`, restrict navigation to the bundled page, and deny WebView2 permission requests. Host exceptions are logged locally at `%LOCALAPPDATA%\FanqieAlarm\host.log`.
+The native host uses a PerMonitorV2 manifest. Release builds disable debug switches such as `--url/--udf/--status/--cdp`, restrict navigation to the bundled page, and deny WebView2 permission requests. Window bounds and maximized state live at `%LOCALAPPDATA%\FanqieAlarm\window.json` and fall back when a monitor is removed. Host exceptions are logged locally at `%LOCALAPPDATA%\FanqieAlarm\host.log`.
 
 ## Known limits
 

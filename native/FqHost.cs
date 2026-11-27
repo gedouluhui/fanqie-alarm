@@ -65,6 +65,14 @@ static class FqHost
     static bool taskbar = true, multi = false;
     static int rx = -1, ry = -1, rw = -1, rh = -1;   // 探针用的物理像素落位
     static string argWarn = "";                      // 非法参数不崩，记下来写进 status
+    static bool hostLogEnabled = true;
+    static bool windowStateEnabled = false;
+
+    class WindowState
+    {
+        public int X, Y, Width, Height;
+        public bool Maximized;
+    }
 
     // ex-style 只能走 CreateParams：实测在 HandleCreated 里 SetWindowLong 加
     // WS_EX_NOREDIRECTIONBITMAP，到 Shown 再读就变回 0x10100——WinForms 建柄以后还会按自己的
@@ -161,6 +169,7 @@ static class FqHost
 
     static void WriteHostLog(string message)
     {
+        if (!hostLogEnabled) return;
         try
         {
             string path = HostLogPath();
@@ -168,6 +177,49 @@ static class FqHost
             File.AppendAllText(path, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff") + " " + message + "\r\n");
         }
         catch (Exception) { }
+    }
+
+    static string WindowStatePath()
+    {
+        return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                            "FanqieAlarm", "window.json");
+    }
+
+    static WindowState LoadWindowState()
+    {
+        try
+        {
+            string path = WindowStatePath();
+            if (!File.Exists(path)) return null;
+            var state = new JavaScriptSerializer().Deserialize<WindowState>(File.ReadAllText(path));
+            if (state == null || state.Width < 320 || state.Height < 420) return null;
+            var bounds = new Rectangle(state.X, state.Y, state.Width, state.Height);
+            foreach (var screen in Screen.AllScreens)
+            {
+                var intersection = Rectangle.Intersect(bounds, screen.Bounds);
+                if (intersection.Width > 80 && intersection.Height > 80) return state;
+            }
+        }
+        catch (Exception) { }
+        return null;
+    }
+
+    static void SaveWindowState(Form form)
+    {
+        if (!windowStateEnabled) return;
+        try
+        {
+            Rectangle bounds = form.WindowState == FormWindowState.Normal ? form.Bounds : form.RestoreBounds;
+            var state = new WindowState
+            {
+                X = bounds.X, Y = bounds.Y, Width = bounds.Width, Height = bounds.Height,
+                Maximized = form.WindowState == FormWindowState.Maximized
+            };
+            string path = WindowStatePath();
+            Directory.CreateDirectory(Path.GetDirectoryName(path));
+            File.WriteAllText(path, new JavaScriptSerializer().Serialize(state));
+        }
+        catch (Exception ex) { WriteHostLog("Window state save failed: " + ex.Message); }
     }
 
     [STAThread]
@@ -226,9 +278,11 @@ static class FqHost
             }
             url = new Uri(page).AbsoluteUri + "?glass=" + glass;
         }
-        if (string.IsNullOrEmpty(udf))
-            udf = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                               "FanqieAlarm", "webview2");
+        string defaultUdf = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                                         "FanqieAlarm", "webview2");
+        if (string.IsNullOrEmpty(udf)) udf = defaultUdf;
+        hostLogEnabled = string.Equals(udf, defaultUdf, StringComparison.OrdinalIgnoreCase);
+        windowStateEnabled = hostLogEnabled;
 
         double scale = 1.0;
         try { using (var g = Graphics.FromHwnd(IntPtr.Zero)) scale = g.DpiX / 96.0; }
@@ -259,6 +313,16 @@ static class FqHost
             }
             catch (Exception) { }
         }
+        WindowState savedWindow = null;
+        if (autoRect && windowStateEnabled)
+        {
+            savedWindow = LoadWindowState();
+            if (savedWindow != null)
+            {
+                px = savedWindow.X; py = savedWindow.Y;
+                pw = savedWindow.Width; ph = savedWindow.Height;
+            }
+        }
 
         var log = new System.Text.StringBuilder();
         if (argWarn.Length > 0) log.Append("args: " + argWarn.Replace("\n", "; ") + "\n");
@@ -282,12 +346,14 @@ static class FqHost
             // 材质没接上的机器上这块就是背景，所以它得等于页面的墙，不能是黑。
             BackColor = Color.FromArgb(232, 236, 243),
             MinimumSize = new Size((int)(320 * scale), (int)(420 * scale)),
-            Size = new Size(pw, ph)
+            Size = new Size(pw, ph),
+            WindowState = savedWindow != null && savedWindow.Maximized ? FormWindowState.Maximized : FormWindowState.Normal
         };
         string ico = Path.Combine(exeDir, "app.ico");
         if (File.Exists(ico)) { try { f.Icon = new Icon(ico); } catch (Exception) { } }
         wv = new WebView2 { Dock = DockStyle.Fill, DefaultBackgroundColor = Color.Transparent };
         f.Controls.Add(wv);
+        f.FormClosing += (sender, cancelArgs) => SaveWindowState(f);
 
         f.HandleCreated += (s, e) =>
         {

@@ -111,7 +111,7 @@ node 验收/test_audio_guard.js --selftest
 
 “我的 → 数据与恢复”可以查看 revision、运行快照、坏档原文、已删除记录和最近 7 份回滚备份。导入、清空和恢复备份都会先创建回滚副本，并在计时锁保护下原子提交。
 
-原生宿主使用 PerMonitorV2 DPI 清单，发布版关闭 `--url/--udf/--status/--cdp` 等调试入口，只允许导航到同目录页面，拒绝 WebView2 权限请求。宿主异常日志写入 `%LOCALAPPDATA%\FanqieAlarm\host.log`。
+原生宿主使用 PerMonitorV2 DPI 清单，发布版关闭 `--url/--udf/--status/--cdp` 等调试入口，只允许导航到同目录页面，拒绝 WebView2 权限请求。窗口位置、尺寸和最大化状态保存在 `%LOCALAPPDATA%\FanqieAlarm\window.json`，屏幕移除时自动回退。宿主异常日志写入 `%LOCALAPPDATA%\FanqieAlarm\host.log`。
 
 ## 已知限制
 

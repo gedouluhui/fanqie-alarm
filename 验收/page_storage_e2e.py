@@ -201,8 +201,8 @@ def main():
     try:
         host = Host(udf)
         a, b = host.a, host.b
-        a.wait("dataReady===true", lambda value: value is True, 20)
-        b.wait("dataReady===true", lambda value: value is True, 20)
+        a.wait("typeof dataReady!=='undefined'&&dataReady===true", lambda value: value is True, 20)
+        b.wait("typeof dataReady!=='undefined'&&dataReady===true", lambda value: value is True, 20)
         print("PASS boot: both WebView2 targets use IndexedDB")
         resources = a.ev("performance.getEntriesByType('resource').map(entry=>entry.name)")
         require(not any(name.startswith(("http://", "https://")) for name in resources), "remote resource loaded: %r" % resources)
