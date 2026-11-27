@@ -11,6 +11,9 @@ native/WebView2Loader.dll
 # 编辑器 / 助手缓存
 .qoder-credits/
 
+# Node 测试依赖
+node_modules/
+
 # 页面历史快照（本地留底用，不进仓库）
 index.html.bak-*
 index.html.before-*.html
