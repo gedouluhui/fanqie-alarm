@@ -1904,6 +1904,10 @@ class FanqieDB {
     this.defaultArchive=options.defaultArchive||(()=>({ver:2,settings:{},tasks:[],sessions:[],cycle:0}));
     this.db=null;
     this.channel=null;
+    this._listeners=new Set();
+    this._timerLockHeld=false;
+    this._releaseTimerLock=null;
+    this._timerLockRequest=null;
   }
   async open(){
     if(!this.idb) throw new Error("IndexedDB unavailable");
@@ -1918,12 +1922,56 @@ class FanqieDB {
       req.onsuccess=()=>resolve(req.result);
       req.onerror=()=>reject(req.error);
     });
-    if(this.Channel) this.channel=new this.Channel("fanqie-alarm");
+    if(this.Channel){
+      this.channel=new this.Channel("fanqie-alarm");
+      this.channel.onmessage=event=>{
+        for(const listener of this._listeners) listener(event.data);
+      };
+    }
   }
   close(){
+    this.releaseTimerLock();
     if(this.channel) this.channel.close();
     if(this.db) this.db.close();
   }
+  subscribe(listener){
+    this._listeners.add(listener);
+    return ()=>this._listeners.delete(listener);
+  }
+  async acquireTimerLock(sourceWindowId){
+    if(this._timerLockHeld) return {ok:true,heldBy:sourceWindowId};
+    if(!this.locks) return {ok:false,error:new Error("Web Locks unavailable")};
+    let acquiredResolve;
+    const acquired=new Promise(resolve=>{acquiredResolve=resolve;});
+    try{
+      const request=this.locks.request("fanqie-alarm-active-timer",{ifAvailable:true},async lock=>{
+        if(!lock){acquiredResolve(null);return null;}
+        this._timerLockHeld=true;
+        acquiredResolve(lock);
+        await new Promise(resolve=>{this._releaseTimerLock=resolve;});
+        this._timerLockHeld=false;
+        this._releaseTimerLock=null;
+        return lock;
+      });
+      this._timerLockRequest=request;
+      request.catch(()=>{});
+      const lock=await Promise.race([acquired,request]);
+      return lock?{ok:true,heldBy:sourceWindowId}:{ok:false};
+    }catch(error){
+      this._timerLockHeld=false;
+      return {ok:false,error};
+    }
+  }
+  async releaseTimerLock(){
+    const release=this._releaseTimerLock;
+    this._releaseTimerLock=null;
+    if(release) release();
+    const request=this._timerLockRequest;
+    this._timerLockRequest=null;
+    if(request) await request.catch(()=>{});
+    this._timerLockHeld=false;
+  }
+  async timerLockHeld(){ return this._timerLockHeld; }
   request(store,method,...args){
     return new Promise((resolve,reject)=>{
       const req=store[method](...args);

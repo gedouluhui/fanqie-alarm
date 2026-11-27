@@ -42,6 +42,52 @@ async function openTestDB(name = "fanqie-test-" + Math.random().toString(36).sli
   return db;
 }
 
+function createLockManager() {
+  const held = new Set();
+  return {
+    request(name, options, callback) {
+      if (held.has(name)) return Promise.resolve(options?.ifAvailable ? callback(null) : undefined);
+      held.add(name);
+      let release;
+      const released = new Promise(resolve => { release = resolve; });
+      const lock = {
+        name,
+        release: () => {
+          if (!held.delete(name)) return;
+          release();
+        }
+      };
+      return Promise.resolve(callback(lock)).finally(() => {
+        if (held.has(name)) {
+          held.delete(name);
+          release();
+        }
+      });
+    },
+    query: async () => []
+  };
+}
+
+function createChannels() {
+  const instances = [];
+  return class FakeChannel {
+    constructor(name) {
+      this.name = name;
+      this.onmessage = null;
+      instances.push(this);
+    }
+    postMessage(data) {
+      for (const channel of instances) {
+        if (channel !== this && channel.name === this.name) channel.onmessage?.({ data });
+      }
+    }
+    close() {
+      const index = instances.indexOf(this);
+      if (index >= 0) instances.splice(index, 1);
+    }
+  };
+}
+
 function focusDone(id, minutes, taskId = null) {
   const startTs = Date.now() - minutes * 60000;
   return {
@@ -286,4 +332,42 @@ test("automatic backups retain only the newest seven", async () => {
   assert.equal(backups[0].archive.settings.goal, 121);
   assert.equal(backups.at(-1).archive.settings.goal, 127);
   db.close();
+});
+
+test("only one window can hold the active timer lock", async () => {
+  const locks = createLockManager();
+  const a = await openTestDB("fanqie-lock-a", { locks });
+  const b = await openTestDB("fanqie-lock-b", { locks });
+  assert.equal((await a.acquireTimerLock("window-a")).ok, true);
+  assert.equal((await b.acquireTimerLock("window-b")).ok, false);
+  assert.equal((await a.acquireTimerLock("window-a")).ok, true);
+  await a.releaseTimerLock();
+  await a.releaseTimerLock();
+  assert.equal((await b.acquireTimerLock("window-b")).ok, true);
+  await b.releaseTimerLock();
+});
+
+test("lock request rejection returns a failure instead of hanging", { timeout: 1000 }, async () => {
+  const db = await openTestDB(undefined, {
+    locks: { request: () => Promise.reject(new Error("lock denied")) }
+  });
+  const result = await db.acquireTimerLock("window-a");
+  assert.equal(result.ok, false);
+  assert.equal(result.error.message, "lock denied");
+});
+
+test("committed revisions are delivered to another window", async () => {
+  const Channel = createChannels();
+  const a = await openTestDB("fanqie-channel-a", { BroadcastChannel: Channel });
+  const b = await openTestDB("fanqie-channel-b", { BroadcastChannel: Channel });
+  const seen = [];
+  const unsubscribe = b.subscribe(message => seen.push(message));
+  const result = await a.commit(draft => { draft.settings.goal = 180; });
+  assert.equal(result.ok, true);
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].type, "state-committed");
+  assert.equal(seen[0].revision, 1);
+  unsubscribe();
+  await a.commit(draft => { draft.settings.goal = 200; });
+  assert.equal(seen.length, 1);
 });
