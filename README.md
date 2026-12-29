@@ -7,6 +7,7 @@
 <img alt="platform" src="https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-lightgrey">
 <img alt="runtime" src="https://img.shields.io/badge/runtime-.NET%20Framework%204%20%2B%20WebView2-blue">
 <img alt="network" src="https://img.shields.io/badge/network-none-brightgreen">
+<img alt="OpenSSF Scorecard" src="https://api.securityscorecards.dev/projects/github.com/gedouluhui/fanqie-alarm/badge">
 </p>
 
 一个**单文件、纯本机**的番茄钟：界面和逻辑全在一个 `index.html` 里，外面套一层
