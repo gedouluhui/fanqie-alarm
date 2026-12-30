@@ -12,12 +12,19 @@ OUT_DIR="${1:-$HERE/dist}"
 CSC='C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 w() { cygpath -w "$1" 2>/dev/null || echo "$1"; }
 mkdir -p "$OUT_DIR"
-"$CSC" -nologo -target:winexe -optimize \
+"$CSC" -nologo -target:winexe -optimize -define:SHIP \
   "-out:$(w "$OUT_DIR/番茄闹钟.exe")" \
   "-win32icon:$(w "$HERE/../app.ico")" \
+  "-win32manifest:$(w "$HERE/app.manifest")" \
   "-r:$(w "$HERE/Microsoft.Web.WebView2.Core.dll")" \
   "-r:$(w "$HERE/Microsoft.Web.WebView2.WinForms.dll")" \
   -r:System.Windows.Forms.dll -r:System.Drawing.dll \
   "$(w "$HERE/FqHost.cs")"
+for f in ../index.html ../app.ico ../LICENSE.txt ../THIRD_PARTY_NOTICES.txt \
+         Microsoft.Web.WebView2.Core.dll Microsoft.Web.WebView2.WinForms.dll WebView2Loader.dll; do
+  src="$HERE/$f"
+  dst="$OUT_DIR/$(basename "$f")"
+  if [ ! "$src" -ef "$dst" ]; then cp -f "$src" "$dst"; fi
+done
 ls -la "$OUT_DIR/番茄闹钟.exe"
 md5sum "$HERE/FqHost.cs" "$OUT_DIR/番茄闹钟.exe"

@@ -37,7 +37,7 @@ WebView2 宿主（C# WinForms）。数据只存在本机 `localStorage`，页面
 - **离开自动停表**：切窗口、最小化、整机休眠都走同一本账；回来按阈值决定"还不还那几秒"
 - **跨零点分账**：22:00 开始跑 3 小时，昨天 / 今天各记多少当场算清，不靠结束时刻归属
 - **进行中快照**：关窗、刷新、崩溃都能恢复，且恢复成"已暂停"，不补计离线时间
-- **多窗口互斥**：同一份存档只许一个窗口写，后开的窗口转只读，可手动接管
+- **多窗口安全并发**：任务与设置使用 IndexedDB 事务合并；同一时间只允许一个窗口持有活动计时锁
 - 待办 / 待办集 / 放弃理由 / 统计热力图 / 高效时段 / 白噪音 / 桌面通知
 - 导出 CSV（对 `= + - @` 前缀做转义）与 JSON 备份
 
@@ -47,8 +47,8 @@ WebView2 宿主（C# WinForms）。数据只存在本机 `localStorage`，页面
 index.html                  全部界面与逻辑（单文件，无外链）
 native/FqHost.cs            WebView2 宿主（DWM 材质、单实例、失败提示）
 native/build_glass.sh       开发壳编译（无图标）
-native/build_ship.sh        交付件编译（带 app.ico）
-native/dist/                编译产物（不入库）
+native/build_ship.sh        交付编译（带图标、DPI 清单、SHIP 安全构建）
+native/dist/                完整便携包（exe、页面、DLL、许可证，不入库）
 验收/                       页面回归、计时真值表、探针与留底
 原生玻璃版-说明.md           玻璃材质那一轮的设计与实测记录
 LICENSE.txt                 许可声明
@@ -70,14 +70,20 @@ WebView2Loader.dll                    # 同上 -> runtimes/win-x64/native
 
 ```bash
 bash native/build_glass.sh <输出目录>   # 开发壳；就地重编会因 cp 同文件 + set -e 失败，必须给别的目录
-bash native/build_ship.sh              # 交付件 -> native/dist/番茄闹钟.exe（带图标）
+bash native/build_ship.sh              # 完整便携包 -> native/dist/（发布版忽略调试参数）
 ```
 
 ## 验收
 
 ```bash
-# 页面功能回归（起一个 WebView2 窗口，走 CDP；不想弹窗时跳过这条）
-python 验收/page_regress.py
+# 安装仅用于测试的 fake-indexeddb
+npm ci
+
+# 完整逻辑门禁（IndexedDB、页面事务、存储、安全、音频、计时与变异）
+npm run test:all
+
+# 单 WebView2 宿主、双页面目标的真实存储 E2E（独立临时 profile）
+PYTHONIOENCODING=utf-8 python 验收/page_storage_e2e.py
 
 # 42 行计时真值表（从 index.html 现盘切真代码跑，锚点缺失直接 rc=3）
 # 有 Node 就直接跑；没有 Node 时可用 Electron 二进制当 Node 用
@@ -103,7 +109,11 @@ node 验收/test_audio_guard.js --selftest
 %LOCALAPPDATA%\FanqieAlarm\webview2
 ```
 
-不写进程序目录，换机时连同这个目录一起备份。键名前缀是 `fanqie-alarm.*`。
+权威数据保存在 WebView2 profile 的 IndexedDB 数据库 `fanqie-alarm`；旧 `localStorage` 主档只作为一次性迁移与回滚副本，不再写入。换机时使用应用内“导出”完整 JSON 备份。
+
+“我的 → 数据与恢复”可以查看 revision、运行快照、坏档原文、已删除记录和最近 7 份回滚备份。导入、清空和恢复备份都会先创建回滚副本，并在计时锁保护下原子提交。
+
+原生宿主使用 PerMonitorV2 DPI 清单，发布版关闭 `--url/--udf/--status/--cdp` 等调试入口，只允许导航到同目录页面，拒绝 WebView2 权限请求。窗口位置、尺寸和最大化状态保存在 `%LOCALAPPDATA%\FanqieAlarm\window.json`，屏幕移除时自动回退。宿主异常日志写入 `%LOCALAPPDATA%\FanqieAlarm\host.log`。
 
 ## 已知限制
 
@@ -116,6 +126,10 @@ node 验收/test_audio_guard.js --selftest
 
 见 `LICENSE.txt`：可免费用、可整体拷贝给家人朋友；不许改名后冒充原作者发布，不许商业售卖。
 第三方组件（Microsoft Edge WebView2）见 `THIRD_PARTY_NOTICES.txt`。
+
+## 交付记录
+
+2026-11-27 的可靠性、无障碍与原生加固交付记录见 [DELIVERY-2026-11-27.md](docs/DELIVERY-2026-11-27.md)。
 
 ## 反馈
 

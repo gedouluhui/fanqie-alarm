@@ -16,11 +16,8 @@ jobs:
         with:
           node-version: "22"
 
-      - name: 存储事务（76 例）
-        run: node 验收/test_storage_transactions.js
+      - name: 安装测试依赖
+        run: npm ci
 
-      - name: 时序与 CSV 真值表（26 例）
-        run: node 验收/test_hardening.js
-
-      - name: 计时证伪器（62 条登记变异，未预定的漏网必须为 0）
-        run: node 验收/falsify_timing.js index.html
+      - name: 完整可靠性与计时门禁
+        run: npm run test:all

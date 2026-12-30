@@ -32,7 +32,7 @@ const PRODUCT = [
   cut('let pickedReason=null;', '$("hdrDate").onclick'),
   cut('function renderSegs(){', '/* ---------------- 待办'),
   cut("// 导入导出", '$("btnWipe").onclick'),
-  cut("const _rt = restoreRT();", "// 滚动过一点"),
+  cut('T.total=secsFor("focus");', "// 滚动过一点"),
 ].join("\n");
 
 class MemoryStorage {

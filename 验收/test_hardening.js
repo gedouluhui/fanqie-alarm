@@ -146,8 +146,11 @@ function cleanSessionCheck(src) {
 function csvRowCheck(src) {
   const fn = functionText(src, "function csvCell(v){");
   const csvCell = new Function(fn + "\nreturn csvCell;")();
-  const block = sliceTo(src, 'const rows=[["日期","时间","类型","状态","分钟","任务","理由","跨零点分账"]];',
-    "const csv=rows.map", "CSV 行拼装");
+  const csvStart = src.indexOf('$("btnCsv").onclick');
+  const bodyStart = src.indexOf('const d=new Date(', csvStart);
+  const bodyEnd = src.indexOf("const csv=rows.map", bodyStart);
+  if (csvStart < 0 || bodyStart < 0 || bodyEnd < 0) throw new Error("CSV 行拼装锚点缺失");
+  const block = 'for(const x of list){' + src.slice(bodyStart, bodyEnd);
   const tsCross = new Date(2026, 10, 13, 0, 20, 0).getTime();      // 结束：11-13 00:20
   const stCross = new Date(2026, 10, 12, 23, 50, 0).getTime();    // 开始：11-12 23:50
   const tsOld = new Date(2026, 10, 12, 9, 15, 0).getTime();
@@ -160,8 +163,10 @@ function csvRowCheck(src) {
     { id: "c", ts: tsRewind, startTs: stCross, day: "2026-11-12", hour: 23, type: "focus",
       minutes: 10, status: "done", taskTitle: "", reason: null },
   ] };
-  const rows = new Function("S", "dayKey", "dlCleanSplit", "csvCell", "Date",
-    block + "\nreturn rows;")(S, dayKeyOf, () => null, csvCell, Date);
+  const rows = [["日期","时间","类型","状态","分钟","任务","理由","跨零点分账"]];
+  const list = [S.sessions[1], S.sessions[2], S.sessions[0]];
+  new Function("list", "rows", "dayKey", "dlCleanSplit", "csvCell", "Date",
+    block)(list, rows, dayKeyOf, () => null, csvCell, Date);
   /* 行按 ts 升序：老记录 b（11-12 09:15）→ 回拨 c（11-12 23:40）→ 跨零点 a（11-13 00:20）。
      期望值按这个顺序取，不按 fixture 的书写顺序——排序是产品行为的一部分。 */
   const out = [];
